@@ -16,3 +16,4 @@ web/dist/
 docs/superpowers/
 .DS_Store
 compare-report/
+evals/synthetic/out/
