@@ -1,3 +1,8 @@
+# `from __future__ import annotations` is load-bearing here: this module defines a class
+# with a method named `list`, which shadows the builtin inside the class body, so a later
+# `-> list[...]` annotation fails at import on Python 3.12/3.13 unless annotations are lazy.
+from __future__ import annotations
+
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from uuid import UUID, uuid4
