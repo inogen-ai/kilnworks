@@ -11,6 +11,7 @@ from kilnworks.core.models import (
     Completion,
     RetrievedChunk,
 )
+from kilnworks.core.strategies import Evidence
 from kilnworks.core.ports import ConnectorRegistry, CostRecorder, Embedder, LLMProvider, VectorIndex
 
 logger = logging.getLogger(__name__)
@@ -48,7 +49,7 @@ def _label(result: RetrievedChunk) -> str:
         # The first heading (typically an H1) is just a restatement of the document
         # title -- e.g. title "kiln-basics" + H1 "Kiln Basics". Rendering both is
         # redundant, so drop the leading element from the *label* only; the raw
-        # `Citation.heading_path` (built separately in `_parse_citations`) is untouched.
+        # `Citation.heading_path` (built separately in `parse_citations`) is untouched.
         heading_path = heading_path[1:]
     if not heading_path:
         return result.title
@@ -74,7 +75,7 @@ def _locator_for(result: RetrievedChunk) -> str | None:
     return timestamp.group(1) if timestamp else None
 
 
-def _parse_citations(text: str, results: Sequence[RetrievedChunk]) -> list[Citation]:
+def parse_citations(text: str, results: Sequence[RetrievedChunk]) -> list[Citation]:
     citations: list[Citation] = []
     seen: set[int] = set()
     for match in re.finditer(r"\[(\d+)\]", text):
@@ -94,6 +95,28 @@ def _parse_citations(text: str, results: Sequence[RetrievedChunk]) -> list[Citat
             )
         )
     return citations
+
+
+def effective_system_prompt(system_prompt: str, answer_language: str) -> str:
+    if not answer_language:
+        return system_prompt
+    return (
+        f"{system_prompt} Always write your answer in {answer_language}, "
+        "regardless of the language of the question or the sources."
+    )
+
+
+def evidence_from(results: Sequence[RetrievedChunk]) -> list[Evidence]:
+    return [
+        Evidence(
+            document_id=r.document_id,
+            source_uri=r.source_uri,
+            title=r.title,
+            text=r.text,
+            locator=_locator_for(r),
+        )
+        for r in results
+    ]
 
 
 class QueryService:
@@ -122,14 +145,6 @@ class QueryService:
         self._system_prompt = system_prompt or SYSTEM_PROMPT
         self._no_answer_text = no_answer_text or NO_ANSWER_TEXT
         self._answer_language = answer_language or ""
-
-    def _effective_system_prompt(self) -> str:
-        if not self._answer_language:
-            return self._system_prompt
-        return (
-            f"{self._system_prompt} Always write your answer in {self._answer_language}, "
-            "regardless of the language of the question or the sources."
-        )
 
     def _federated_results(
         self,
@@ -231,7 +246,8 @@ class QueryService:
         if not results:
             return Answer(text=self._no_answer_text, citations=[])
         completion = self._llm.complete(
-            self._effective_system_prompt(), build_user_prompt(question, results)
+            effective_system_prompt(self._system_prompt, self._answer_language),
+            build_user_prompt(question, results),
         )
         if self._cost:
             self._cost.record_cost(
@@ -240,7 +256,7 @@ class QueryService:
             )
         return Answer(
             text=completion.text,
-            citations=_parse_citations(completion.text, results),
+            citations=parse_citations(completion.text, results),
             model=completion.model,
         )
 
@@ -259,7 +275,8 @@ class QueryService:
             return
         completion: Completion | None = None
         for event in self._llm.stream(
-            self._effective_system_prompt(), build_user_prompt(question, results)
+            effective_system_prompt(self._system_prompt, self._answer_language),
+            build_user_prompt(question, results),
         ):
             if isinstance(event, Completion):
                 completion = event
@@ -274,6 +291,6 @@ class QueryService:
             )
         yield Answer(
             text=completion.text,
-            citations=_parse_citations(completion.text, results),
+            citations=parse_citations(completion.text, results),
             model=completion.model,
         )
