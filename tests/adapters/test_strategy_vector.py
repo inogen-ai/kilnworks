@@ -2,10 +2,16 @@ from kilnworks.adapters.embedders.fake import FakeEmbedder
 from kilnworks.adapters.llm.fake import FakeLLM
 from kilnworks.adapters.pgvector_store import PgVectorStore
 from kilnworks.adapters.strategies.chunked import ChunkStrategy
+import pytest
 from kilnworks.core.chunking import HeadingAwareChunker
 from kilnworks.core.models import Document
 from kilnworks.core.query import NO_ANSWER_TEXT
-from kilnworks.core.strategies import DEFAULT_DATASET_ID, Dataset, SourceItem
+from kilnworks.core.strategies import (
+    DEFAULT_DATASET_ID,
+    Dataset,
+    SourceItem,
+    StrategyIndexError,
+)
 
 DATASET = Dataset(id=DEFAULT_DATASET_ID, name="default")
 
@@ -184,3 +190,24 @@ def test_strategies_and_datasets_are_scoped(conn):
     titles = [e.title for e in vector.answer(DATASET, "raku firing", ["public"]).evidence]
     assert "x" not in titles
     assert [e.title for e in vector.answer(second, "raku firing", ["public"]).evidence] == ["x"]
+
+
+class _ChunkWriteFails(PgVectorStore):
+    def upsert_chunks(self, chunks, embeddings, strategy="vector", contexts=None):
+        raise RuntimeError("chunk write exploded")
+
+
+def test_add_failure_after_embedding_carries_spent_usage(conn):
+    store = _ChunkWriteFails(conn)
+    embedder = FakeEmbedder()
+    strategy = ChunkStrategy(store, HeadingAwareChunker(), embedder, FakeLLM())
+    item = _item(store, "doc", "the kiln fires at 1300 degrees")
+    with pytest.raises(StrategyIndexError) as caught:
+        strategy.add(DATASET, [item])
+    expected = embedder.embed(["the kiln fires at 1300 degrees"]).total_tokens
+    assert str(caught.value) == "chunk write exploded"
+    assert [(u.kind, u.model, u.input_tokens) for u in caught.value.usage] == [
+        ("embedding", embedder.model_name, expected)
+    ]
+    assert isinstance(caught.value.__cause__, RuntimeError)
+    assert str(caught.value.__cause__) == "chunk write exploded"

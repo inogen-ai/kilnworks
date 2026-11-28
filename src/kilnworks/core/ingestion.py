@@ -1,3 +1,5 @@
+from collections.abc import Iterable
+
 from kilnworks.core.models import DOC_STATUS_READY, Document, IngestReport, SourceFailure
 from kilnworks.core.ports import CostRecorder, DatasetStore, DocumentSource, DocumentStore
 from kilnworks.core.strategies import (
@@ -6,7 +8,9 @@ from kilnworks.core.strategies import (
     IndexReport,
     RagStrategy,
     SourceItem,
+    StrategyIndexError,
     StrategyRegistry,
+    TokenUsage,
 )
 
 
@@ -43,6 +47,7 @@ class IngestionService:
             doc = item
             self._record_extraction_usage(doc, user_id)
             reports: dict[str, IndexReport] = {}
+            failed_usage: list[TokenUsage] = []
             try:
                 self._check_acl(target, maintained, doc)
                 self._check_token_cap(maintained, doc)
@@ -50,7 +55,11 @@ class IngestionService:
                     doc_id = self._store.upsert_document(doc, target.id)
                     source_item = _source_item(doc, doc_id)
                     for strategy in maintained:
-                        reports[strategy.name] = strategy.add(target, [source_item])
+                        try:
+                            reports[strategy.name] = strategy.add(target, [source_item])
+                        except StrategyIndexError as exc:
+                            failed_usage = exc.usage
+                            raise
                     active = reports.get(target.active_strategy)
                     self._store.merge_document_metadata(
                         doc_id, {"chunk_count": active.chunks if active else 0}
@@ -66,7 +75,9 @@ class IngestionService:
             finally:
                 # Tokens a strategy reported were spent even if the transaction then
                 # rolled back, so they are recorded either way.
-                self._record_index_usage(reports.values(), user_id)
+                self._record_index_usage(
+                    [*reports.values(), IndexReport(usage=failed_usage)], user_id
+                )
         return report
 
     def _record_extraction_usage(self, doc: Document, user_id: str | None) -> None:
@@ -88,7 +99,7 @@ class IngestionService:
                 context, user_id=user_id,
             )
 
-    def _record_index_usage(self, reports, user_id: str | None) -> None:
+    def _record_index_usage(self, reports: Iterable[IndexReport], user_id: str | None) -> None:
         if not self._cost:
             return
         for index_report in reports:

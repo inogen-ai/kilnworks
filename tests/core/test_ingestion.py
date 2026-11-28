@@ -97,8 +97,11 @@ def _exploding_service(conn):
     return _service(conn, [_vector(conn, ExplodingEmbedder())])
 
 
-def _chunk_count(conn):
-    return conn.execute("SELECT (metadata->>'chunk_count')::int FROM documents").fetchone()[0]
+def _chunk_count(conn, source_uri):
+    return conn.execute(
+        "SELECT (metadata->>'chunk_count')::int FROM documents WHERE source_uri = %s",
+        (source_uri,),
+    ).fetchone()[0]
 
 
 def test_ingests_folder_and_marks_documents_ready(conn, tmp_path):
@@ -258,11 +261,43 @@ def test_brand_new_document_failure_creates_failed_row(conn, tmp_path):
 def test_embedding_cost_recorded_even_when_persistence_fails(conn, tmp_path):
     (tmp_path / "doc.md").write_text("content that gets embedded")
     cost = RecordingCost()
+    failing_strategy = _vector(conn, store=FailingChunksStore(PgVectorStore(conn)))
+    service = _service(conn, [failing_strategy], cost=cost)
+    report = service.ingest(LocalFolderSource(tmp_path))
+    assert report.succeeded == 0 and len(report.failed) == 1
+    assert [event[0] for event in cost.events] == ["embedding"]  # spend still recorded
+
+
+def test_index_cost_recorded_when_marking_ready_fails(conn, tmp_path):
+    (tmp_path / "doc.md").write_text("content that gets embedded")
+    cost = RecordingCost()
     # The strategy embeds and returns its report; persistence then fails afterwards.
     service = _service(conn, store=FailingMarkStore(PgVectorStore(conn)), cost=cost)
     report = service.ingest(LocalFolderSource(tmp_path))
     assert report.succeeded == 0 and len(report.failed) == 1
-    assert [event[0] for event in cost.events] == ["embedding"]  # spend still recorded
+    assert "mark exploded" in report.failed[0][1]
+    assert [event[0] for event in cost.events] == ["embedding"]
+
+
+def test_strategy_failure_after_embedding_keeps_previous_version_and_records_spend(
+    conn, tmp_path
+):
+    (tmp_path / "doc.md").write_text("version one content")
+    assert _service(conn).ingest(LocalFolderSource(tmp_path)).succeeded == 1
+
+    (tmp_path / "doc.md").write_text("version two content")
+    cost = RecordingCost()
+    failing_strategy = _vector(conn, store=FailingChunksStore(PgVectorStore(conn)))
+    report = _service(conn, [failing_strategy], cost=cost).ingest(LocalFolderSource(tmp_path))
+    assert report.succeeded == 0
+    assert report.failed[0][1] == "chunk write exploded"  # the original error's text
+    status, content, error = conn.execute(
+        "SELECT status, content, error FROM documents"
+    ).fetchone()
+    assert (status, content, error) == ("ready", "version one content", "chunk write exploded")
+    assert conn.execute("SELECT text FROM chunks").fetchall() == [("version one content",)]
+    assert [(e[0], e[4]) for e in cost.events] == [("embedding", "ingest")]
+    assert cost.events[0][2] > 0
 
 
 class ExplodingFailureRecorder:
@@ -401,7 +436,7 @@ def test_ingest_stores_content_and_original_path(conn, tmp_path):
 def test_chunk_count_metadata_still_recorded(conn, tmp_path):
     (tmp_path / "doc.md").write_text("# One\n\nfirst part\n\n# Two\n\nsecond part")
     assert _service(conn).ingest(LocalFolderSource(tmp_path)).succeeded == 1
-    chunk_count = _chunk_count(conn)
+    chunk_count = _chunk_count(conn, (tmp_path / "doc.md").resolve().as_uri())
     assert chunk_count == conn.execute("SELECT count(*) FROM chunks").fetchone()[0]
     assert chunk_count >= 1
 
@@ -420,7 +455,7 @@ def test_all_maintained_strategies_receive_the_document(conn):
     assert [item.document_id for item in items] == [doc_id]
     assert items[0].text == "alpha content here"
     # chunk_count comes from the active strategy (vector), not the spy's 99
-    chunk_count = _chunk_count(conn)
+    chunk_count = _chunk_count(conn, "file:///a.md")
     assert chunk_count == 1
 
 

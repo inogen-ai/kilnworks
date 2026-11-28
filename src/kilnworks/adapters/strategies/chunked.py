@@ -21,6 +21,7 @@ from kilnworks.core.strategies import (
     IndexReport,
     SourceItem,
     StrategyAnswer,
+    StrategyIndexError,
     StrategyTraits,
     TokenUsage,
 )
@@ -91,43 +92,52 @@ class ChunkStrategy:
         chunk_count = 0
         embedded_tokens = 0
         usage: list[TokenUsage] = []
-        for item in items:
-            spans = self._chunker.chunk(item.text)
-            if not spans:
-                continue
-            contexts, context_usage = self._contexts(item, spans)
-            usage.extend(context_usage)
-            texts = [
-                f"{context}\n\n{span.text}" if context else span.text
-                for span, context in zip(spans, contexts or [""] * len(spans), strict=True)
-            ]
-            batch = self._embedder.embed(texts)
-            embedded_tokens += batch.total_tokens
-            chunks = [
-                Chunk(
-                    id=uuid4(),
-                    document_id=item.document_id,
-                    ordinal=ordinal,
-                    text=span.text,
-                    heading_path=list(span.heading_path),
-                    acl_tags=item.acl_tags,
-                    page=span.page,
-                )
-                for ordinal, span in enumerate(spans)
-            ]
-            self._store.upsert_chunks(
-                chunks, batch.vectors, strategy=self.name, contexts=contexts
-            )
-            chunk_count += len(chunks)
-        usage.append(
-            TokenUsage(
+
+        def spent() -> list[TokenUsage]:
+            embedding = TokenUsage(
                 kind="embedding", model=self._embedder.model_name, input_tokens=embedded_tokens
             )
-        )
+            return [*usage, embedding]
+
+        try:
+            for item in items:
+                spans = self._chunker.chunk(item.text)
+                if not spans:
+                    continue
+                contexts, context_usage = self._contexts(item, spans)
+                usage.extend(context_usage)
+                texts = [
+                    f"{context}\n\n{span.text}" if context else span.text
+                    for span, context in zip(spans, contexts or [""] * len(spans), strict=True)
+                ]
+                batch = self._embedder.embed(texts)
+                embedded_tokens += batch.total_tokens
+                chunks = [
+                    Chunk(
+                        id=uuid4(),
+                        document_id=item.document_id,
+                        ordinal=ordinal,
+                        text=span.text,
+                        heading_path=list(span.heading_path),
+                        acl_tags=item.acl_tags,
+                        page=span.page,
+                    )
+                    for ordinal, span in enumerate(spans)
+                ]
+                self._store.upsert_chunks(
+                    chunks, batch.vectors, strategy=self.name, contexts=contexts
+                )
+                chunk_count += len(chunks)
+        except Exception as exc:
+            if not usage and embedded_tokens == 0:
+                raise
+            # Tokens already spent must still reach the ledger.
+            spent_usage = [u for u in spent() if u.input_tokens or u.output_tokens]
+            raise StrategyIndexError(str(exc), usage=spent_usage) from exc
         return IndexReport(
             documents=len(items),
             chunks=chunk_count,
-            usage=usage,
+            usage=spent(),
             seconds=time.monotonic() - started,
         )
 

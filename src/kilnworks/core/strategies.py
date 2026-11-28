@@ -28,6 +28,14 @@ class TokenUsage(BaseModel):
     output_tokens: int = 0
 
 
+class StrategyIndexError(Exception):
+    """A strategy's indexing failed after it had already spent `usage`."""
+
+    def __init__(self, message: str, usage: Sequence[TokenUsage] = ()):
+        super().__init__(message)
+        self.usage: list[TokenUsage] = list(usage)
+
+
 class SourceItem(BaseModel):
     document_id: UUID
     source_uri: str
