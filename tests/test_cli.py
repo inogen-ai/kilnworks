@@ -20,6 +20,10 @@ def _clean_tables(pg_url):
     init_db(conn)  # ensure tables exist even if a test dropped nothing
     conn.execute("TRUNCATE documents CASCADE")
     conn.execute("DELETE FROM datasets WHERE name <> 'default'")
+    conn.execute(
+        "UPDATE datasets SET active_strategy = 'vector', "
+        "maintained_strategies = '{vector}' WHERE name = 'default'"
+    )
     conn.execute("TRUNCATE cost_events")
     conn.execute("TRUNCATE users")
     conn.close()
@@ -359,3 +363,61 @@ def test_eval_runs_against_the_named_dataset(pg_url, tmp_path, monkeypatch):
     assert "unknown dataset 'nope'; create it with: kilnworks dataset create nope" in (
         unknown.output
     )
+
+
+def test_dataset_use_switches_strategy(pg_url, tmp_path, monkeypatch):
+    _fake_env(monkeypatch, pg_url, tmp_path)
+    corpus = tmp_path / "corpus"
+    corpus.mkdir()
+    (corpus / "q3.md").write_text("# Q3\n\nRevenue grew in the third quarter.")
+    assert runner.invoke(app, ["ingest", str(corpus)]).exit_code == 0
+
+    used = runner.invoke(app, ["dataset", "use", "default", "hybrid", "--yes"])
+    assert used.exit_code == 0, used.output
+    assert "Dataset 'default' now uses 'hybrid'." in used.output
+    shown = runner.invoke(app, ["dataset", "show", "default"])
+    assert "default  strategy=hybrid  documents=1" in shown.output
+    assert "maintained: hybrid" in shown.output
+    asked = runner.invoke(app, ["ask", "What grew in the third quarter?"])
+    assert asked.exit_code == 0, asked.output
+    assert asked.output.strip()
+
+
+def test_dataset_use_refuses_pre_upgrade_documents_but_ask_still_works(
+    pg_url, tmp_path, monkeypatch
+):
+    _fake_env(monkeypatch, pg_url, tmp_path)
+    corpus = tmp_path / "corpus"
+    corpus.mkdir()
+    (corpus / "q3.md").write_text("# Q3\n\nRevenue grew in the third quarter.")
+    assert runner.invoke(app, ["ingest", str(corpus)]).exit_code == 0
+    conn = connect(pg_url)
+    conn.execute("UPDATE documents SET content = NULL")
+    conn.close()
+
+    used = runner.invoke(app, ["dataset", "use", "default", "hybrid", "--yes"])
+    assert used.exit_code == 1
+    assert "were ingested before datasets existed and have no stored text" in used.output
+    assert "re-ingest them first" in used.output
+    asked = runner.invoke(app, ["ask", "What grew in the third quarter?"])
+    assert asked.exit_code == 0, asked.output
+    assert asked.output.strip()
+
+
+def test_dataset_use_unknown_strategy_lists_available(pg_url, tmp_path, monkeypatch):
+    _fake_env(monkeypatch, pg_url, tmp_path)
+    used = runner.invoke(app, ["dataset", "use", "default", "graph", "--yes"])
+    assert used.exit_code == 1
+    assert "unknown strategy 'graph'; available: vector, hybrid, contextual" in used.output
+
+
+def test_dataset_use_prints_cost_estimate_for_llm_strategies(pg_url, tmp_path, monkeypatch):
+    _fake_env(monkeypatch, pg_url, tmp_path)
+    corpus = tmp_path / "corpus"
+    corpus.mkdir()
+    (corpus / "q3.md").write_text("# Q3\n\nRevenue grew in the third quarter.")
+    assert runner.invoke(app, ["ingest", str(corpus)]).exit_code == 0
+    used = runner.invoke(app, ["dataset", "use", "default", "contextual", "--yes"])
+    assert used.exit_code == 0, used.output
+    assert "Estimated indexing cost: $0.00" in used.output
+    assert "Every later ingest into 'default' will also pay" in used.output

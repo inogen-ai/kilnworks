@@ -1,13 +1,17 @@
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Protocol
+from pathlib import Path
+from typing import TYPE_CHECKING, Protocol
 from uuid import UUID
 
 from pydantic import BaseModel
 
-from kilnworks.core.errors import UnknownStrategy
+from kilnworks.core.errors import DatasetNotReady, StrategyNotDeployable, UnknownStrategy
 from kilnworks.core.models import Citation, RetrievedChunk
+
+if TYPE_CHECKING:
+    from kilnworks.core.ports import DatasetStore
 
 DEFAULT_DATASET = "default"
 DEFAULT_DATASET_ID = UUID("00000000-0000-0000-0000-000000000001")
@@ -150,3 +154,73 @@ class StrategyRegistry:
 
     def names(self) -> list[str]:
         return list(self._by_name)
+
+
+class StrategyManager:
+    """Builds a strategy's index for a dataset and switches the dataset to it."""
+
+    def __init__(self, registry: StrategyRegistry, datasets: "DatasetStore"):
+        self._registry = registry
+        self._datasets = datasets
+
+    def skip_reason(self, dataset: Dataset, name: str) -> str | None:
+        strategy = self._registry.get(name)
+        availability = strategy.availability()
+        if not availability.ok:
+            return availability.reason
+        if strategy.traits.needs_originals:
+            missing = sum(
+                1
+                for item in self._datasets.items(dataset.id)
+                if item.original_path is None or not Path(item.original_path).is_file()
+            )
+            if missing:
+                return f"{missing} document(s) have no original file; re-ingest them"
+        return None
+
+    def deploy_blocker(self, dataset: Dataset, name: str) -> str | None:
+        strategy = self._registry.get(name)
+        if strategy.traits.enforces_acl:
+            return None
+        signatures = self._datasets.acl_signatures(dataset.id)
+        if len(signatures) > 1:
+            return (
+                f"{name!r} cannot enforce per-document permissions and this dataset's "
+                f"documents carry {len(signatures)} different sets of access tags"
+            )
+        return None
+
+    def build(self, dataset: Dataset, name: str) -> IndexReport:
+        strategy = self._registry.get(name)
+        missing = self._datasets.missing_content(dataset.id)
+        if missing > 0:
+            raise DatasetNotReady(
+                f"{missing} document(s) in dataset {dataset.name!r} were ingested before "
+                "datasets existed and have no stored text; re-ingest them first"
+            )
+        items = self._datasets.items(dataset.id)
+        if not items:
+            raise DatasetNotReady(f"dataset {dataset.name!r} has no documents")
+        return strategy.index(dataset, items)
+
+    def activate(
+        self, dataset: Dataset, name: str, already_built: bool = False
+    ) -> IndexReport | None:
+        reason = self.skip_reason(dataset, name) or self.deploy_blocker(dataset, name)
+        if reason:
+            raise StrategyNotDeployable(reason)
+        previous = list(dataset.maintained_strategies)
+        report: IndexReport | None = None
+        if not already_built and name not in previous:
+            try:
+                report = self.build(dataset, name)
+            except Exception:
+                self._registry.get(name).drop(dataset)
+                raise
+        self._datasets.set_strategies(dataset.id, name, [name])
+        dataset.active_strategy = name
+        dataset.maintained_strategies = [name]
+        for old in previous:
+            if old != name:
+                self._registry.get(old).drop(dataset)
+        return report

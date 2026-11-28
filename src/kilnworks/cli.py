@@ -9,7 +9,7 @@ import typer
 from kilnworks.adapters.pg_datasets import PgDatasetStore
 from kilnworks.adapters.sources.localfolder import LocalFolderSource
 from kilnworks.core.errors import ProviderError, UnknownDataset
-from kilnworks.core.strategies import DEFAULT_DATASET, Dataset
+from kilnworks.core.strategies import DEFAULT_DATASET, Dataset, StrategyIndexError, TokenUsage
 from kilnworks.db.connection import connect, init_db
 from kilnworks.evals.dataset import load_cases
 from kilnworks.evals.runner import EvalRunner
@@ -17,6 +17,7 @@ from kilnworks.settings import Settings
 from kilnworks.wiring import (
     Services,
     build_judge,
+    build_price_table,
     build_services,
     embedding_dimensions_message,
     embedding_dimensions_out_of_range,
@@ -263,6 +264,55 @@ def dataset_show(name: str) -> None:
         missing = store.missing_content(dataset.id)
         if missing > 0:
             typer.echo(f"needs re-ingest: {missing}")
+
+
+def _record_index_usage(services: Services, usages: list[TokenUsage]) -> None:
+    for usage in usages:
+        if usage.input_tokens == 0 and usage.output_tokens == 0:
+            continue
+        services.cost.record_cost(
+            usage.kind, usage.model, usage.input_tokens, usage.output_tokens, "ingest"
+        )
+
+
+@dataset_app.command("use")
+def dataset_use(
+    name: str,
+    strategy: str,
+    yes: bool = typer.Option(False, "--yes", help="Skip the confirmation prompt."),
+) -> None:
+    """Build STRATEGY's index for dataset NAME and make the dataset use it."""
+    try:
+        settings = Settings()
+    except ValueError as exc:
+        _die(str(exc))
+    services = _services_or_exit()
+    try:
+        dataset = services.datasets.get(name)
+    except UnknownDataset:
+        _unknown_dataset(name)
+    try:
+        chosen = services.strategies.get(strategy)
+        if chosen.traits.llm_calls_at_index and chosen.name not in dataset.maintained_strategies:
+            estimate = chosen.estimate(services.datasets.items(dataset.id))
+            total = build_price_table(settings).total(estimate.index)
+            cost = f"${total:.2f}" if total is not None else "unpriced"
+            typer.echo(f"Estimated indexing cost: {cost}")
+            typer.echo(
+                f"Every later ingest into {name!r} will also pay this strategy's "
+                "per-document indexing cost."
+            )
+            if not yes and not typer.confirm("Proceed?"):
+                raise typer.Exit(code=1)
+        report = services.manager.activate(dataset, strategy)
+    except StrategyIndexError as exc:
+        _record_index_usage(services, exc.usage)
+        _die(str(exc))
+    except (ValueError, ProviderError) as exc:
+        _die(str(exc))
+    if report is not None:
+        _record_index_usage(services, report.usage)
+    typer.echo(f"Dataset {name!r} now uses {strategy!r}.")
 
 
 @app.command()

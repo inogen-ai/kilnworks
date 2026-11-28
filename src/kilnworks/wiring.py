@@ -33,7 +33,7 @@ from kilnworks.core.query import (
     QueryService,
     effective_system_prompt,
 )
-from kilnworks.core.strategies import RagStrategy, StrategyRegistry
+from kilnworks.core.strategies import RagStrategy, StrategyManager, StrategyRegistry
 from kilnworks.costmeter import PgCostLedger
 from kilnworks.costmeter.prices import PriceTable, load_price_table
 from kilnworks.db.connection import connect
@@ -52,6 +52,8 @@ class Services:
     store: PgVectorStore
     datasets: PgDatasetStore
     strategies: StrategyRegistry
+    manager: StrategyManager
+    cost: LedgerCostRecorder
 
 
 MAX_EMBEDDING_DIMENSIONS = 2000
@@ -403,4 +405,6 @@ def build_services_prepared(settings: Settings, conn) -> Services:
         store=store,
         datasets=datasets,
         strategies=strategies,
+        manager=StrategyManager(strategies, datasets),
+        cost=cost,
     )
