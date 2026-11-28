@@ -49,6 +49,7 @@ class ChunkStrategy:
         llm: LLMProvider,
         system_prompt: str = SYSTEM_PROMPT,
         no_answer_text: str = NO_ANSWER_TEXT,
+        chat_model: str = "",
     ):
         self._store = store
         self._chunker = chunker
@@ -56,6 +57,7 @@ class ChunkStrategy:
         self._llm = llm
         self._system_prompt = system_prompt
         self._no_answer_text = no_answer_text
+        self._chat_model = chat_model
 
     def availability(self) -> Availability:
         return Availability(ok=True)
@@ -72,7 +74,7 @@ class ChunkStrategy:
             per_question=[
                 TokenUsage(
                     kind="chat",
-                    model="",
+                    model=self._chat_model,
                     input_tokens=limit * 400 + 200,
                     output_tokens=200,
                 )

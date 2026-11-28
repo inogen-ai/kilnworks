@@ -123,3 +123,64 @@ def test_estimate_scales_with_text_and_limit():
     assert big.per_question[0].input_tokens == 8 * 400 + 200
     assert big.per_question[0].output_tokens == 200
     assert strategy.availability().ok
+
+
+def test_estimate_uses_configured_chat_model():
+    strategy = ChunkStrategy(
+        None, HeadingAwareChunker(), FakeEmbedder(), FakeLLM(), chat_model="gpt-x"
+    )
+    item = SourceItem(
+        document_id=DEFAULT_DATASET_ID, source_uri="u", title="t", text="a b", acl_tags=["public"]
+    )
+    assert strategy.estimate([item]).per_question[0].model == "gpt-x"
+
+
+class _Other(ChunkStrategy):
+    name = "other"
+
+
+def test_strategies_and_datasets_are_scoped(conn):
+    store, _, vector = _strategy(conn)
+    other = _Other(store, HeadingAwareChunker(), FakeEmbedder(), FakeLLM())
+    item = _item(store, "kiln-basics", "Stoneware fires at cone 10.")
+    vector.index(DATASET, [item])
+    other.index(DATASET, [item])
+    strategies = {
+        row[0]
+        for row in conn.execute(
+            "SELECT strategy FROM chunks WHERE document_id = %s", (item.document_id,)
+        ).fetchall()
+    }
+    assert strategies == {"vector", "other"}
+    for strategy in (vector, other):
+        answer = strategy.answer(DATASET, "stoneware cone", ["public"])
+        assert answer.evidence[0].document_id == item.document_id
+
+    other.drop(DATASET)
+    remaining = {
+        row[0]
+        for row in conn.execute(
+            "SELECT strategy FROM chunks WHERE document_id = %s", (item.document_id,)
+        ).fetchall()
+    }
+    assert remaining == {"vector"}
+    assert vector.answer(DATASET, "stoneware cone", ["public"]).evidence
+
+    # A chunk in a second dataset is invisible when answering for the default dataset.
+    second_id = conn.execute(
+        "INSERT INTO datasets (id, name) VALUES (gen_random_uuid(), 'second') RETURNING id"
+    ).fetchone()[0]
+    second = Dataset(id=second_id, name="second")
+    doc_id = store.upsert_document(
+        Document(source_uri="file:///x.md", title="x", text="Raku firing.", acl_tags=["public"]),
+        second_id,
+    )
+    store.mark_document(doc_id, "ready")
+    x = SourceItem(
+        document_id=doc_id, source_uri="file:///x.md", title="x", text="Raku firing.",
+        acl_tags=["public"],
+    )
+    vector.add(second, [x])
+    titles = [e.title for e in vector.answer(DATASET, "raku firing", ["public"]).evidence]
+    assert "x" not in titles
+    assert [e.title for e in vector.answer(second, "raku firing", ["public"]).evidence] == ["x"]

@@ -11,8 +11,8 @@ from kilnworks.core.models import (
     Completion,
     RetrievedChunk,
 )
-from kilnworks.core.strategies import Evidence
 from kilnworks.core.ports import ConnectorRegistry, CostRecorder, Embedder, LLMProvider, VectorIndex
+from kilnworks.core.strategies import Evidence
 
 logger = logging.getLogger(__name__)
 
