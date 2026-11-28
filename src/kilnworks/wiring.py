@@ -36,6 +36,7 @@ from kilnworks.core.query import (
 from kilnworks.core.strategies import RagStrategy, StrategyManager, StrategyRegistry
 from kilnworks.costmeter import PgCostLedger
 from kilnworks.costmeter.prices import PriceTable, load_price_table
+from kilnworks.evals.compare import Comparator
 from kilnworks.db.connection import connect
 from kilnworks.evals.judge import Judge, LLMJudge, SubstringJudge
 from kilnworks.settings import Settings
@@ -407,4 +408,15 @@ def build_services_prepared(settings: Settings, conn) -> Services:
         strategies=strategies,
         manager=StrategyManager(strategies, datasets),
         cost=cost,
+    )
+
+
+def build_comparator(settings: Settings, services: Services) -> Comparator:
+    return Comparator(
+        services.manager,
+        services.strategies,
+        services.datasets,
+        build_compare_judge(settings),
+        build_price_table(settings),
+        cost=services.cost,
     )

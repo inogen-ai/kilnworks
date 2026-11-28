@@ -80,6 +80,24 @@ def render_evidence(evidence: Sequence[Evidence]) -> str:
     return "\n\n".join(f"[{i}] ({e.title}) {e.text}" for i, e in enumerate(evidence, start=1))
 
 
+def check_cases(cases: Sequence[EvalCase]) -> None:
+    """Raise ValueError unless every question has a reference answer to judge against."""
+    if not cases:
+        raise ValueError("no questions")
+    missing = sum(1 for case in cases if not case.expected_answer.strip())
+    if missing:
+        raise ValueError(
+            f"{missing} question(s) have no expected_answer; compare needs a reference "
+            "answer for every question"
+        )
+
+
+def no_runnable_message(skipped: Sequence[Skipped]) -> str:
+    return "no strategy can run on this dataset: " + "; ".join(
+        f"{s.strategy}: {s.reason}" for s in skipped
+    )
+
+
 def _rate(flags: Iterable[bool]) -> float:
     flags = list(flags)
     return sum(flags) / len(flags) if flags else 0.0
@@ -150,21 +168,11 @@ class Comparator:
         apply: bool = False,
         progress: Callable[[str], None] | None = None,
     ) -> Comparison:
-        if not cases:
-            raise ValueError("no questions")
-        missing = sum(1 for case in cases if not case.expected_answer.strip())
-        if missing:
-            raise ValueError(
-                f"{missing} question(s) have no expected_answer; compare needs a reference "
-                "answer for every question"
-            )
+        check_cases(cases)
         ds = self._datasets.get(dataset)
         runnable, skipped = self._split(ds, strategies)
         if not runnable:
-            raise ValueError(
-                "no strategy can run on this dataset: "
-                + "; ".join(f"{s.strategy}: {s.reason}" for s in skipped)
-            )
+            raise ValueError(no_runnable_message(skipped))
         if not self._datasets.items(ds.id):
             raise DatasetNotReady(f"dataset {ds.name!r} has no documents")
         if principals is None:

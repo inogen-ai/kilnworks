@@ -8,15 +8,23 @@ import typer
 
 from kilnworks.adapters.pg_datasets import PgDatasetStore
 from kilnworks.adapters.sources.localfolder import LocalFolderSource
-from kilnworks.core.errors import ProviderError, UnknownDataset
+from kilnworks.core.errors import (
+    DatasetNotReady,
+    ProviderError,
+    UnknownDataset,
+    UnknownStrategy,
+)
 from kilnworks.core.strategies import DEFAULT_DATASET, Dataset, StrategyIndexError, TokenUsage
 from kilnworks.db.connection import connect, init_db
+from kilnworks.evals.compare import check_cases, no_runnable_message
 from kilnworks.evals.dataset import load_cases
+from kilnworks.evals.report import render_table, write_report
 from kilnworks.evals.runner import EvalRunner
 from kilnworks.settings import Settings
 from kilnworks.wiring import (
     Services,
     build_judge,
+    build_comparator,
     build_price_table,
     build_services,
     embedding_dimensions_message,
@@ -350,3 +358,70 @@ def worker(once: bool = typer.Option(False, "--once", help="Drain the queue and 
 
 if __name__ == "__main__":
     app()
+
+
+@app.command("compare")
+def compare_command(
+    dataset: str = DATASET_OPTION,
+    questions: Path = typer.Option(..., "--questions", help="JSONL question file with answers."),
+    strategies: str = typer.Option(
+        "", "--strategies", help="Comma-separated strategies (default: all)."
+    ),
+    apply: bool = typer.Option(False, "--apply", help="Switch the dataset to the winner."),
+    yes: bool = typer.Option(False, "--yes", help="Skip the confirmation prompt."),
+    max_cost_per_question: float | None = typer.Option(
+        None, "--max-cost-per-question", help="Exclude strategies costing more per question."
+    ),
+    report: Path = typer.Option(Path("compare-report"), "--report", help="Report directory."),
+    limit: int = typer.Option(8, "--limit", help="Passages retrieved per question."),
+    principal: list[str] | None = typer.Option(
+        None, "--principal", help="Principal to ask as (repeatable)."
+    ),
+) -> None:
+    """Compare RAG strategies on a dataset with your own questions."""
+    try:
+        settings = Settings()
+    except ValueError as exc:
+        _die(str(exc))
+    services = _services_or_exit()
+    names = [n.strip() for n in strategies.split(",") if n.strip()] or None
+    comparator = build_comparator(settings, services)
+    try:
+        cases = load_cases(questions)
+        check_cases(cases)
+        preview = comparator.preview(dataset, names, n_questions=len(cases), limit=limit)
+        if not preview.runnable:
+            _die(no_runnable_message(preview.skipped))
+        if preview.documents == 0:
+            _die(f"dataset {dataset!r} has no documents")
+        typer.echo(f"Will run: {', '.join(preview.runnable)}")
+        for skipped in preview.skipped:
+            typer.echo(f"Skipping {skipped.strategy}: {skipped.reason}")
+        if preview.estimated_cost is None:
+            typer.echo("Estimated cost: unknown (unpriced model)")
+        else:
+            typer.echo(f"Estimated cost: ${preview.estimated_cost:.2f}")
+        typer.echo(f"{len(cases)} questions over {preview.documents} documents")
+        if not yes and not typer.confirm("Proceed?"):
+            typer.echo("Aborted; nothing changed.")
+            raise typer.Exit(code=0)
+        comparison = comparator.run(
+            dataset,
+            cases,
+            strategies=names,
+            limit=limit,
+            principals=principal or None,
+            max_cost_per_question=max_cost_per_question,
+            apply=apply,
+            progress=typer.echo,
+        )
+    except UnknownDataset:
+        _unknown_dataset(dataset)
+    except (ValueError, UnknownStrategy, DatasetNotReady, ProviderError) as exc:
+        _die(str(exc))
+    typer.echo(render_table(comparison))
+    json_path, md_path = write_report(comparison, report)
+    typer.echo(f"Wrote {json_path}")
+    typer.echo(f"Wrote {md_path}")
+    if apply and not comparison.applied:
+        _die("--apply was requested but nothing was applied.")

@@ -1,3 +1,5 @@
+import json
+import shutil
 from pathlib import Path
 
 import psycopg
@@ -8,6 +10,7 @@ from kilnworks.adapters.strategies.contextual import ContextualStrategy
 from kilnworks.cli import app
 from kilnworks.core.strategies import StrategyIndexError, TokenUsage
 from kilnworks.db.connection import connect
+from kilnworks.evals.compare import Comparison
 
 runner = CliRunner()
 REPO_ROOT = Path(__file__).parents[1]
@@ -500,3 +503,125 @@ def test_dataset_use_declined_prompt_changes_nothing(pg_url, tmp_path, monkeypat
     assert "Proceed?" in used.output
     assert "Aborted; nothing changed." in used.output
     assert "strategy=vector" in runner.invoke(app, ["dataset", "show", "default"]).output
+
+
+SMOKE_QUESTIONS = [
+    ("alpha", "How hot does the alpha test kiln get?", "eleven hundred degrees"),
+    ("beta", "What does the beta glaze bucket hold?", "forty litres of celadon"),
+    ("gamma", "How long does bisqueware wait on the gamma shelf?", "nine days before glazing"),
+]
+
+
+def _compare_env(monkeypatch, pg_url, tmp_path, rows=SMOKE_QUESTIONS):
+    _fake_env(monkeypatch, pg_url, tmp_path)
+    corpus = tmp_path / "corpus"
+    shutil.copytree(REPO_ROOT / "evals" / "smoke-corpus", corpus)
+    assert runner.invoke(app, ["ingest", str(corpus)]).exit_code == 0
+    questions = tmp_path / "q.jsonl"
+    questions.write_text(
+        "".join(
+            json.dumps({"question": q, "expected_sources": [stem], "expected_answer": a}) + "\n"
+            for stem, q, a in rows
+        )
+    )
+    return questions
+
+
+def _chunk_strategies(pg_url):
+    conn = connect(pg_url)
+    try:
+        return {r[0] for r in conn.execute("SELECT DISTINCT strategy FROM chunks").fetchall()}
+    finally:
+        conn.close()
+
+
+def test_compare_end_to_end_picks_fake_echo_and_applies(pg_url, tmp_path, monkeypatch):
+    questions = _compare_env(monkeypatch, pg_url, tmp_path)
+    report = tmp_path / "out"
+    result = runner.invoke(
+        app,
+        ["compare", "--dataset", "default", "--questions", str(questions), "--yes", "--apply",
+         "--report", str(report)],
+    )
+    assert result.exit_code == 0, result.output
+    assert "Will run:" in result.output and "Winner: fake-echo (applied)" in result.output
+    assert str(report / "report.json") in result.output
+    comparison = Comparison.model_validate_json((report / "report.json").read_text())
+    assert comparison.decision.winner == "fake-echo" and comparison.applied is True
+    assert (report / "report.md").read_text().startswith("# Strategy comparison: default")
+    shown = runner.invoke(app, ["dataset", "show", "default"])
+    assert "strategy=fake-echo" in shown.output
+    assert not {"hybrid", "contextual"} & _chunk_strategies(pg_url)
+
+
+def test_compare_without_yes_asks_and_no_runs_nothing(pg_url, tmp_path, monkeypatch):
+    questions = _compare_env(monkeypatch, pg_url, tmp_path)
+    report = tmp_path / "out"
+    result = runner.invoke(
+        app, ["compare", "--questions", str(questions), "--report", str(report)], input="n\n"
+    )
+    assert result.exit_code == 0, result.output
+    assert "Proceed?" in result.output
+    assert not report.exists()
+    assert not {"hybrid", "contextual"} & _chunk_strategies(pg_url)
+
+
+def test_compare_restricts_to_named_strategies(pg_url, tmp_path, monkeypatch):
+    questions = _compare_env(monkeypatch, pg_url, tmp_path)
+    report = tmp_path / "out"
+    result = runner.invoke(
+        app,
+        ["compare", "--questions", str(questions), "--yes", "--report", str(report),
+         "--strategies", " vector, hybrid,"],
+    )
+    assert result.exit_code == 0, result.output
+    comparison = Comparison.model_validate_json((report / "report.json").read_text())
+    assert [r.strategy for r in comparison.results] == ["vector", "hybrid"]
+    assert comparison.applied is False
+
+
+def test_compare_question_file_without_answers_exits_1_in_one_line(
+    pg_url, tmp_path, monkeypatch
+):
+    questions = _compare_env(monkeypatch, pg_url, tmp_path)
+    questions.write_text(json.dumps({"question": "q?", "expected_sources": ["alpha"]}) + "\n")
+    result = runner.invoke(app, ["compare", "--questions", str(questions), "--yes"])
+    assert result.exit_code == 1
+    assert "no expected_answer" in result.output
+    assert len(result.output.strip().splitlines()) == 1
+    assert "Proceed?" not in result.output
+
+
+def test_compare_on_empty_dataset_exits_1_in_one_line(pg_url, tmp_path, monkeypatch):
+    _fake_env(monkeypatch, pg_url, tmp_path)
+    questions = tmp_path / "q.jsonl"
+    questions.write_text(
+        json.dumps({"question": "q?", "expected_sources": ["a"], "expected_answer": "x"}) + "\n"
+    )
+    result = runner.invoke(app, ["compare", "--questions", str(questions), "--yes"])
+    assert result.exit_code == 1
+    assert len(result.output.strip().splitlines()) == 1
+
+
+def test_compare_unknown_strategy_exits_1_listing_available(pg_url, tmp_path, monkeypatch):
+    questions = _compare_env(monkeypatch, pg_url, tmp_path)
+    result = runner.invoke(
+        app, ["compare", "--questions", str(questions), "--yes", "--strategies", "graph"]
+    )
+    assert result.exit_code == 1
+    assert "unknown strategy 'graph'; available: vector, hybrid, contextual" in result.output
+
+
+def test_compare_apply_with_no_winner_applied_exits_1_after_writing_report(
+    pg_url, tmp_path, monkeypatch
+):
+    questions = _compare_env(monkeypatch, pg_url, tmp_path)
+    report = tmp_path / "out"
+    result = runner.invoke(
+        app,
+        ["compare", "--questions", str(questions), "--yes", "--apply", "--report", str(report),
+         "--max-cost-per-question", "-1"],
+    )
+    assert result.exit_code == 1
+    assert "No winner: every strategy was excluded." in result.output
+    assert (report / "report.json").exists()
