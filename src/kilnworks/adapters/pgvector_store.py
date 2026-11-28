@@ -45,7 +45,7 @@ class PgVectorStore:
         row = self._conn.execute(
             """INSERT INTO documents (id, source_uri, title, acl_tags, metadata)
                VALUES (%s, %s, %s, %s, %s)
-               ON CONFLICT (source_uri) DO UPDATE
+               ON CONFLICT (dataset_id, source_uri) DO UPDATE
                    SET title = EXCLUDED.title, acl_tags = EXCLUDED.acl_tags,
                        metadata = EXCLUDED.metadata,
                        status = 'pending', error = NULL
@@ -71,7 +71,7 @@ class PgVectorStore:
         self._conn.execute(
             f"""INSERT INTO documents (id, source_uri, title, status, error)
                 VALUES (%(id)s, %(uri)s, %(title)s, '{DOC_STATUS_FAILED}', %(error)s)
-                ON CONFLICT (source_uri) DO UPDATE
+                ON CONFLICT (dataset_id, source_uri) DO UPDATE
                     SET error = EXCLUDED.error,
                         status = CASE WHEN documents.status = '{DOC_STATUS_READY}'
                                       THEN documents.status ELSE '{DOC_STATUS_FAILED}' END""",
