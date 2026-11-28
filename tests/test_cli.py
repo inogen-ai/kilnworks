@@ -4,7 +4,9 @@ import psycopg
 import pytest
 from typer.testing import CliRunner
 
+from kilnworks.adapters.strategies.contextual import ContextualStrategy
 from kilnworks.cli import app
+from kilnworks.core.strategies import StrategyIndexError, TokenUsage
 from kilnworks.db.connection import connect
 
 runner = CliRunner()
@@ -399,6 +401,7 @@ def test_dataset_use_refuses_pre_upgrade_documents_but_ask_still_works(
     assert used.exit_code == 1
     assert "were ingested before datasets existed and have no stored text" in used.output
     assert "re-ingest them first" in used.output
+    assert "strategy=vector" in runner.invoke(app, ["dataset", "show", "default"]).output
     asked = runner.invoke(app, ["ask", "What grew in the third quarter?"])
     assert asked.exit_code == 0, asked.output
     assert asked.output.strip()
@@ -421,3 +424,79 @@ def test_dataset_use_prints_cost_estimate_for_llm_strategies(pg_url, tmp_path, m
     assert used.exit_code == 0, used.output
     assert "Estimated indexing cost: $0.00" in used.output
     assert "Every later ingest into 'default' will also pay" in used.output
+
+
+def _ingest_one(tmp_path):
+    corpus = tmp_path / "corpus"
+    corpus.mkdir()
+    (corpus / "q3.md").write_text("# Q3\n\nRevenue grew in the third quarter.")
+    assert runner.invoke(app, ["ingest", str(corpus)]).exit_code == 0
+
+
+def _clear_costs(pg_url):
+    conn = connect(pg_url)
+    conn.execute("TRUNCATE cost_events")
+    conn.close()
+
+
+def _ingest_costs(pg_url):
+    conn = connect(pg_url)
+    rows = conn.execute(
+        "SELECT kind, input_tokens, output_tokens FROM cost_events WHERE context = 'ingest'"
+    ).fetchall()
+    conn.close()
+    return rows
+
+
+def test_dataset_use_records_index_usage_in_the_ledger(pg_url, tmp_path, monkeypatch):
+    _fake_env(monkeypatch, pg_url, tmp_path)
+    _ingest_one(tmp_path)
+    _clear_costs(pg_url)
+    used = runner.invoke(app, ["dataset", "use", "default", "contextual", "--yes"])
+    assert used.exit_code == 0, used.output
+    rows = _ingest_costs(pg_url)
+    assert any(kind == "embedding" and inp > 0 for kind, inp, _ in rows)
+    assert any(kind == "chat" and inp > 0 and out > 0 for kind, inp, out in rows)
+
+
+def test_dataset_use_records_usage_of_a_failed_build(pg_url, tmp_path, monkeypatch):
+    _fake_env(monkeypatch, pg_url, tmp_path)
+    _ingest_one(tmp_path)
+    _clear_costs(pg_url)
+
+    def failing_index(self, dataset, items):
+        raise StrategyIndexError(
+            "contextual: provider went away",
+            usage=[TokenUsage(kind="chat", model="fake", input_tokens=40, output_tokens=7)],
+        )
+
+    monkeypatch.setattr(ContextualStrategy, "index", failing_index)
+    used = runner.invoke(app, ["dataset", "use", "default", "contextual", "--yes"])
+    assert used.exit_code == 1
+    assert "provider went away" in used.output
+    assert _ingest_costs(pg_url) == [("chat", 40, 7)]
+    shown = runner.invoke(app, ["dataset", "show", "default"])
+    assert "strategy=vector" in shown.output
+
+
+def test_dataset_use_refusal_comes_before_the_prompt(pg_url, tmp_path, monkeypatch):
+    _fake_env(monkeypatch, pg_url, tmp_path)
+    _ingest_one(tmp_path)
+    conn = connect(pg_url)
+    conn.execute("UPDATE documents SET content = NULL")
+    conn.close()
+    used = runner.invoke(app, ["dataset", "use", "default", "contextual"], input="y\n")
+    assert used.exit_code == 1
+    assert "Proceed?" not in used.output
+    assert "Estimated indexing cost" not in used.output
+    assert "re-ingest them first" in used.output
+
+
+def test_dataset_use_declined_prompt_changes_nothing(pg_url, tmp_path, monkeypatch):
+    _fake_env(monkeypatch, pg_url, tmp_path)
+    _ingest_one(tmp_path)
+    used = runner.invoke(app, ["dataset", "use", "default", "contextual"], input="n\n")
+    assert used.exit_code == 0, used.output
+    assert "Proceed?" in used.output
+    assert "Aborted; nothing changed." in used.output
+    assert "strategy=vector" in runner.invoke(app, ["dataset", "show", "default"]).output

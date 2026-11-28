@@ -293,6 +293,7 @@ def dataset_use(
         _unknown_dataset(name)
     try:
         chosen = services.strategies.get(strategy)
+        services.manager.check(dataset, strategy)
         if chosen.traits.llm_calls_at_index and chosen.name not in dataset.maintained_strategies:
             estimate = chosen.estimate(services.datasets.items(dataset.id))
             total = build_price_table(settings).total(estimate.index)
@@ -303,7 +304,8 @@ def dataset_use(
                 "per-document indexing cost."
             )
             if not yes and not typer.confirm("Proceed?"):
-                raise typer.Exit(code=1)
+                typer.echo("Aborted; nothing changed.")
+                raise typer.Exit(code=0)
         report = services.manager.activate(dataset, strategy)
     except StrategyIndexError as exc:
         _record_index_usage(services, exc.usage)

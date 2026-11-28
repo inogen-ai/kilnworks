@@ -1,3 +1,4 @@
+import logging
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -12,6 +13,8 @@ from kilnworks.core.models import Citation, RetrievedChunk
 
 if TYPE_CHECKING:
     from kilnworks.core.ports import DatasetStore
+
+logger = logging.getLogger(__name__)
 
 DEFAULT_DATASET = "default"
 DEFAULT_DATASET_ID = UUID("00000000-0000-0000-0000-000000000001")
@@ -190,32 +193,44 @@ class StrategyManager:
             )
         return None
 
-    def build(self, dataset: Dataset, name: str) -> IndexReport:
-        strategy = self._registry.get(name)
+    def check(self, dataset: Dataset, name: str) -> None:
+        """Raise StrategyNotDeployable / DatasetNotReady if `name` cannot be made active
+        now. Readiness is only required when the strategy has to be built."""
+        reason = self.skip_reason(dataset, name) or self.deploy_blocker(dataset, name)
+        if reason:
+            raise StrategyNotDeployable(reason)
+        if name not in dataset.maintained_strategies:
+            self._check_ready(dataset)
+
+    def _check_ready(self, dataset: Dataset) -> None:
         missing = self._datasets.missing_content(dataset.id)
         if missing > 0:
             raise DatasetNotReady(
                 f"{missing} document(s) in dataset {dataset.name!r} were ingested before "
                 "datasets existed and have no stored text; re-ingest them first"
             )
-        items = self._datasets.items(dataset.id)
-        if not items:
+        if not self._datasets.items(dataset.id):
             raise DatasetNotReady(f"dataset {dataset.name!r} has no documents")
-        return strategy.index(dataset, items)
+
+    def build(self, dataset: Dataset, name: str) -> IndexReport:
+        strategy = self._registry.get(name)
+        self._check_ready(dataset)
+        return strategy.index(dataset, self._datasets.items(dataset.id))
 
     def activate(
         self, dataset: Dataset, name: str, already_built: bool = False
     ) -> IndexReport | None:
-        reason = self.skip_reason(dataset, name) or self.deploy_blocker(dataset, name)
-        if reason:
-            raise StrategyNotDeployable(reason)
+        self.check(dataset, name)
         previous = list(dataset.maintained_strategies)
         report: IndexReport | None = None
         if not already_built and name not in previous:
             try:
                 report = self.build(dataset, name)
             except Exception:
-                self._registry.get(name).drop(dataset)
+                try:
+                    self._registry.get(name).drop(dataset)
+                except Exception:
+                    logger.warning("could not drop partial index of %r", name, exc_info=True)
                 raise
         self._datasets.set_strategies(dataset.id, name, [name])
         dataset.active_strategy = name

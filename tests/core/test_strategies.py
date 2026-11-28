@@ -232,3 +232,24 @@ def test_unavailable_strategy_cannot_be_activated():
     _with_item(datasets)
     with pytest.raises(StrategyNotDeployable, match="gpu is offline"):
         manager.activate(ds, "gpu")
+
+
+def test_failed_drop_after_failed_build_does_not_mask_the_build_error():
+    old, new = _Spy("vector"), _Spy("new", fail=True)
+
+    def broken_drop(dataset):
+        raise OSError("cleanup failed")
+
+    new.drop = broken_drop
+    manager, datasets, ds = _manager(old, new)
+    _with_item(datasets)
+    with pytest.raises(RuntimeError, match="boom"):
+        manager.activate(ds, "new")
+
+
+def test_check_raises_before_any_build():
+    manager, datasets, ds = _manager(_Spy("vector"), _Spy("new"))
+    with pytest.raises(DatasetNotReady, match="has no documents"):
+        manager.check(ds, "new")
+    _with_item(datasets)
+    manager.check(ds, "new")
