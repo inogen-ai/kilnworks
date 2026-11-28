@@ -13,7 +13,7 @@ from kilnworks.core.models import (
     RetrievedChunk,
     SourceFailure,
 )
-from kilnworks.core.strategies import Dataset, SourceItem
+from kilnworks.core.strategies import DEFAULT_DATASET_ID, Dataset, SourceItem
 
 
 class Embedder(Protocol):
@@ -28,20 +28,28 @@ class DocumentSource(Protocol):
 
 
 class DocumentStore(Protocol):
-    def upsert_document(self, doc: Document) -> UUID: ...
+    def upsert_document(self, doc: Document, dataset_id: UUID = DEFAULT_DATASET_ID) -> UUID: ...
+
+    def merge_document_metadata(self, document_id: UUID, extra: dict[str, object]) -> None: ...
 
     def mark_document(self, document_id: UUID, status: str, error: str | None = None) -> None: ...
 
     def transaction(self) -> AbstractContextManager: ...
 
-    def record_ingest_failure(self, source_uri: str, error: str) -> None: ...
+    def record_ingest_failure(
+        self, source_uri: str, error: str, dataset_id: UUID = DEFAULT_DATASET_ID
+    ) -> None: ...
 
     def delete_document(self, document_id: UUID, principals: Sequence[str]) -> bool: ...
 
 
 class VectorIndex(Protocol):
     def upsert_chunks(
-        self, chunks: Sequence[Chunk], embeddings: Sequence[Sequence[float]]
+        self,
+        chunks: Sequence[Chunk],
+        embeddings: Sequence[Sequence[float]],
+        strategy: str = "vector",
+        contexts: Sequence[str] | None = None,
     ) -> None: ...
 
     def search(
@@ -50,7 +58,23 @@ class VectorIndex(Protocol):
         principals: Sequence[str],
         limit: int = 8,
         source_ids: Sequence[UUID] | None = None,
+        dataset_id: UUID = DEFAULT_DATASET_ID,
+        strategy: str = "vector",
     ) -> list[RetrievedChunk]: ...
+
+    def keyword_search(
+        self,
+        query: str,
+        principals: Sequence[str],
+        limit: int = 8,
+        source_ids: Sequence[UUID] | None = None,
+        dataset_id: UUID = DEFAULT_DATASET_ID,
+        strategy: str = "hybrid",
+    ) -> list[RetrievedChunk]: ...
+
+    def delete_chunks(
+        self, dataset_id: UUID, strategy: str, document_ids: Sequence[UUID] | None = None
+    ) -> None: ...
 
     def delete_document_chunks(self, document_id: UUID) -> None: ...
 

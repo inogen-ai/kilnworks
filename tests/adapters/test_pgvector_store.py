@@ -1,8 +1,10 @@
 from uuid import uuid4
 
 from kilnworks.adapters.embedders.fake import FakeEmbedder
+from kilnworks.adapters.pg_datasets import PgDatasetStore
 from kilnworks.adapters.pgvector_store import PgVectorStore
 from kilnworks.core.models import Chunk, Document
+from kilnworks.core.strategies import DEFAULT_DATASET_ID
 
 
 def _seed(store, embedder, text, acl_tags):
@@ -195,7 +197,7 @@ def test_record_ingest_failure_covers_all_three_status_branches(conn):
     row = conn.execute(
         "SELECT status, error FROM documents WHERE source_uri = 'file:///new.md'"
     ).fetchone()
-    assert row == ("failed", "failed again")   # non-ready row: stays/becomes failed
+    assert row == ("failed", "failed again")  # non-ready row: stays/becomes failed
 
     doc = Document(source_uri="file:///live.md", title="live", text="v1")
     doc_id = store.upsert_document(doc)
@@ -204,4 +206,91 @@ def test_record_ingest_failure_covers_all_three_status_branches(conn):
     row = conn.execute(
         "SELECT status, error FROM documents WHERE source_uri = 'file:///live.md'"
     ).fetchone()
-    assert row == ("ready", "reingest exploded")   # ready row survives with error noted
+    assert row == ("ready", "reingest exploded")  # ready row survives with error noted
+
+
+def _chunk_into(store, embedder, doc_id, text, dataset_id, strategy, tags=("public",)):
+    store.delete_chunks(dataset_id, strategy, [doc_id])
+    chunk = Chunk(document_id=doc_id, ordinal=0, text=text, acl_tags=list(tags))
+    store.upsert_chunks([chunk], embedder.embed([text]).vectors, strategy=strategy)
+
+
+def test_same_uri_in_two_datasets_is_two_documents(conn):
+    store, embedder = PgVectorStore(conn), FakeEmbedder()
+    other = PgDatasetStore(conn).create("other")
+    doc = Document(source_uri="file:///same.md", title="t", text="same text")
+    first = store.upsert_document(doc)
+    second = store.upsert_document(doc.model_copy(update={"id": uuid4()}), other.id)
+    assert first != second
+    for doc_id, ds in ((first, DEFAULT_DATASET_ID), (second, other.id)):
+        _chunk_into(store, embedder, doc_id, "same text", ds, "vector")
+    assert store.delete_document(first, ["public"])
+    remaining = conn.execute("SELECT document_id FROM chunks").fetchall()
+    assert remaining == [(second,)]
+
+
+def test_reupsert_same_dataset_keeps_one_document_and_updates_content(conn):
+    store = PgVectorStore(conn)
+    first = store.upsert_document(Document(source_uri="file:///r.md", title="v1", text="old"))
+    second = store.upsert_document(
+        Document(source_uri="file:///r.md", title="v2", text="new"), DEFAULT_DATASET_ID
+    )
+    assert first == second
+    rows = conn.execute("SELECT title, content FROM documents").fetchall()
+    assert rows == [("v2", "new")]
+
+
+def test_search_is_scoped_by_dataset_and_strategy(conn):
+    store, embedder = PgVectorStore(conn), FakeEmbedder()
+    other = PgDatasetStore(conn).create("other")
+    text = "the kiln fires at 1300 degrees"
+    vec = embedder.embed([text]).vectors[0]
+    d1 = _seed_doc(store, "file:///1.md", text, DEFAULT_DATASET_ID)
+    d2 = _seed_doc(store, "file:///2.md", text, other.id)
+    _chunk_into(store, embedder, d1, text, DEFAULT_DATASET_ID, "vector")
+    _chunk_into(store, embedder, d1, text, DEFAULT_DATASET_ID, "hybrid")
+    _chunk_into(store, embedder, d2, text, other.id, "vector")
+    hits = store.search(vec, ["public"], dataset_id=DEFAULT_DATASET_ID, strategy="vector")
+    assert len(hits) == 1
+    assert hits[0].document_id == d1
+
+
+def _seed_doc(store, uri, text, dataset_id=DEFAULT_DATASET_ID):
+    doc_id = store.upsert_document(Document(source_uri=uri, title="d", text=text), dataset_id)
+    store.mark_document(doc_id, "ready")
+    return doc_id
+
+
+def test_keyword_search_matches_any_term_and_respects_acl(conn):
+    store, embedder = PgVectorStore(conn), FakeEmbedder()
+    text = "celadon fires at cone 10"
+    doc_id = _seed_doc(store, "file:///k.md", text)
+    store.delete_chunks(DEFAULT_DATASET_ID, "hybrid", [doc_id])
+    store.upsert_chunks(
+        [Chunk(document_id=doc_id, ordinal=0, text=text, acl_tags=["eng"])],
+        embedder.embed([text]).vectors,
+        strategy="hybrid",
+    )
+    hits = store.keyword_search("what cone does celadon need", ["eng"])
+    assert len(hits) == 1
+    assert hits[0].score > 0
+    assert store.keyword_search("what cone does celadon need", ["hr"]) == []
+
+
+def test_keyword_search_with_only_stopwords_returns_empty(conn):
+    store, embedder = PgVectorStore(conn), FakeEmbedder()
+    doc_id = _seed_doc(store, "file:///s.md", "the of and")
+    _chunk_into(store, embedder, doc_id, "the of and", DEFAULT_DATASET_ID, "hybrid")
+    assert store.keyword_search("the of and", ["public"]) == []
+
+
+def test_delete_chunks_for_some_documents_only(conn):
+    store, embedder = PgVectorStore(conn), FakeEmbedder()
+    a = _seed_doc(store, "file:///a.md", "alpha")
+    b = _seed_doc(store, "file:///b.md", "beta")
+    for doc_id, text in ((a, "alpha"), (b, "beta")):
+        _chunk_into(store, embedder, doc_id, text, DEFAULT_DATASET_ID, "vector")
+    store.delete_chunks(DEFAULT_DATASET_ID, "vector", [a])
+    assert conn.execute("SELECT document_id FROM chunks").fetchall() == [(b,)]
+    store.delete_chunks(DEFAULT_DATASET_ID, "vector")
+    assert conn.execute("SELECT count(*) FROM chunks").fetchone()[0] == 0
