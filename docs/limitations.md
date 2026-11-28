@@ -42,8 +42,9 @@
   and prompt, not on ground-truth labels.
 - **The judge defaults to the same model/provider as the generator** (self-judging
   bias). `KILNWORKS_JUDGE_PROVIDER` and `KILNWORKS_JUDGE_MODEL` (set together) select an
-  independent judge for `kilnworks compare`; `compare` warns when it is not set. The
-  `kilnworks eval` gate still judges faithfulness with the chat model.
+  independent judge, used both by `kilnworks compare` and for the faithfulness judge of
+  `kilnworks eval`. When they are unset the chat model grades its own answers, and
+  `compare` warns about it.
 - **With fake providers, all eval metrics exercise the pipeline mechanically, not
   semantically.** The fake embedder (SHA256-based exact-match ranking) and fake LLM
   (canned responses) do not reflect real retrieval or generation quality. Deterministic

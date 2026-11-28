@@ -99,7 +99,7 @@ directory.
 | `index s` | Seconds spent building it. |
 | `deployable` | `yes` if the strategy can be made active on this dataset (see [The permission rule](#the-permission-rule)). |
 
-The strategy the dataset already uses has an `index $` of `$0.0000`, because its index
+A strategy the dataset already maintains has an `index $` of `$0.0000`, because its index
 exists already. `report.md` also has a table of correctness by question type.
 
 Below the table come lines for strategies that were skipped (for example, one that
@@ -162,12 +162,15 @@ is recorded under `ingest`).
 The judge marks each answer correct or incorrect against the reference answer, and
 faithful or not against the evidence. By default it is the same model that answers.
 That works, but a model can be lenient with its own output, and `compare` warns you.
-For an independent judge, set both:
+For an independent judge, set both. They apply to `compare` and also to the
+faithfulness judge of `kilnworks eval`:
 
     export KILNWORKS_JUDGE_PROVIDER=anthropic    # openai, anthropic or ollama
     export KILNWORKS_JUDGE_MODEL=claude-opus-4-8
 
-Setting only one is an error.
+Setting only one is an error. With fake providers these settings have no effect:
+`compare` grades by case-insensitive substring match against the reference answer, and
+`eval` uses a canned faithfulness reply.
 
 ## Limiting indexing cost
 
@@ -231,10 +234,12 @@ the world. Ingest and compare each one the usual way:
 Things to know before running them:
 
 - They need a real model. See below.
-- The `images` dataset, and the image files in `pdf` and `mixed`, only produce text if
-  a vision provider is configured at ingest (`KILNWORKS_VISION_PROVIDER`; see
-  Multimodal ingestion in the [README](../README.md)). Without one, those files fail
-  to ingest and the questions about them cannot be answered.
+- The `images` dataset, and the floor-plan PNG in `mixed`, only produce text if a
+  vision provider is configured at ingest (`KILNWORKS_VISION_PROVIDER`; see Multimodal
+  ingestion in the [README](../README.md)). Without one, those files fail to ingest
+  and the questions about them cannot be answered. The `pdf` dataset needs no vision
+  provider: PDFs are read as text only, so the chart embedded in `annual-report.pdf`
+  is not described and its chart questions go unanswered.
 - The question files include `visual` questions, whose answer exists only in a chart
   or picture. The three strategies in this stage read text, so expect them to do
   poorly on those. Question sets made by `evalset generate` contain no `visual`

@@ -370,7 +370,7 @@ Environment variables (all prefixed `KILNWORKS_`):
 | `KILNWORKS_NO_ANSWER_TEXT`         | *(unset, built-in default)*              | Override the "nothing found" fallback answer |
 | `KILNWORKS_ANSWER_LANGUAGE`        | *(unset, follows the question's language)* | Force every answer into a specific language |
 | `KILNWORKS_MAX_INDEX_TOKENS_PER_DOCUMENT` | `0` (no limit)                      | Reject a document whose indexing would need more LLM tokens than this, for strategies that call an LLM at index time (`contextual`) |
-| `KILNWORKS_JUDGE_PROVIDER`         | *(unset, the chat model judges)*         | Separate judge for `compare`: `openai`, `anthropic`, `ollama`; set together with `KILNWORKS_JUDGE_MODEL` |
+| `KILNWORKS_JUDGE_PROVIDER`         | *(unset, the chat model judges)*         | Separate judge for `compare` and for `kilnworks eval` faithfulness: `openai`, `anthropic`, `ollama`; set together with `KILNWORKS_JUDGE_MODEL` |
 | `KILNWORKS_JUDGE_MODEL`            | *(unset)*                                | Model the judge provider uses              |
 | `KILNWORKS_MODEL_PRICES`           | *(unset, built-in prices)*               | JSON `{"model": [usd_per_million_input, usd_per_million_output]}` overriding the built-in price snapshot |
 
