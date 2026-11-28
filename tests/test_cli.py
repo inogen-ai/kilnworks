@@ -1,5 +1,7 @@
 import json
 import shutil
+import subprocess
+import sys
 from pathlib import Path
 
 import psycopg
@@ -625,3 +627,27 @@ def test_compare_apply_with_no_winner_applied_exits_1_after_writing_report(
     assert result.exit_code == 1
     assert "No winner: every strategy was excluded." in result.output
     assert (report / "report.json").exists()
+
+
+def test_python_dash_m_registers_every_command():
+    result = subprocess.run(
+        [sys.executable, "-m", "kilnworks.cli", "--help"],
+        capture_output=True, text=True, cwd=REPO_ROOT, timeout=60,
+    )
+    assert result.returncode == 0, result.stderr
+    for name in ("compare", "dataset", "ingest", "eval"):
+        assert name in result.stdout
+
+
+def test_compare_with_two_strategies_budget_and_principal(pg_url, tmp_path, monkeypatch):
+    questions = _compare_env(monkeypatch, pg_url, tmp_path)
+    report = tmp_path / "out"
+    result = runner.invoke(
+        app,
+        ["compare", "--questions", str(questions), "--yes", "--report", str(report),
+         "--strategies", "vector,fake-echo", "--max-cost-per-question", "1",
+         "--principal", "public"],
+    )
+    assert result.exit_code == 0, result.output
+    comparison = Comparison.model_validate_json((report / "report.json").read_text())
+    assert [r.strategy for r in comparison.results] == ["vector", "fake-echo"]

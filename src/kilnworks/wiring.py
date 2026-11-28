@@ -36,8 +36,8 @@ from kilnworks.core.query import (
 from kilnworks.core.strategies import RagStrategy, StrategyManager, StrategyRegistry
 from kilnworks.costmeter import PgCostLedger
 from kilnworks.costmeter.prices import PriceTable, load_price_table
-from kilnworks.evals.compare import Comparator
 from kilnworks.db.connection import connect
+from kilnworks.evals.compare import Comparator
 from kilnworks.evals.judge import Judge, LLMJudge, SubstringJudge
 from kilnworks.settings import Settings
 

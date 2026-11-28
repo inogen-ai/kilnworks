@@ -23,8 +23,8 @@ from kilnworks.evals.runner import EvalRunner
 from kilnworks.settings import Settings
 from kilnworks.wiring import (
     Services,
-    build_judge,
     build_comparator,
+    build_judge,
     build_price_table,
     build_services,
     embedding_dimensions_message,
@@ -356,10 +356,6 @@ def worker(once: bool = typer.Option(False, "--once", help="Drain the queue and 
         typer.echo(f"Processed {processed} job(s).")
 
 
-if __name__ == "__main__":
-    app()
-
-
 @app.command("compare")
 def compare_command(
     dataset: str = DATASET_OPTION,
@@ -425,3 +421,7 @@ def compare_command(
     typer.echo(f"Wrote {md_path}")
     if apply and not comparison.applied:
         _die("--apply was requested but nothing was applied.")
+
+
+if __name__ == "__main__":
+    app()
