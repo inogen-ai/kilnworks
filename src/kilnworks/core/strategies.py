@@ -1,3 +1,5 @@
+import hashlib
+import json
 import logging
 import re
 from collections.abc import Sequence
@@ -165,6 +167,8 @@ class StrategyManager:
     def __init__(self, registry: StrategyRegistry, datasets: "DatasetStore"):
         self._registry = registry
         self._datasets = datasets
+        # (dataset id, strategy) -> fingerprints of the documents its last build indexed
+        self._snapshots: dict[tuple[UUID, str], dict[UUID, str]] = {}
 
     def skip_reason(self, dataset: Dataset, name: str) -> str | None:
         strategy = self._registry.get(name)
@@ -215,27 +219,79 @@ class StrategyManager:
     def build(self, dataset: Dataset, name: str) -> IndexReport:
         strategy = self._registry.get(name)
         self.check_ready(dataset)
-        return strategy.index(dataset, self._datasets.items(dataset.id))
+        items = self._datasets.items(dataset.id)
+        report = strategy.index(dataset, items)
+        self._snapshots[(dataset.id, name)] = _fingerprints(items)
+        return report
 
     def activate(
         self, dataset: Dataset, name: str, already_built: bool = False
     ) -> IndexReport | None:
+        """Switch `dataset` to `name`, building its index unless `already_built`. Inside
+        the dataset lock the new index is first brought up to date with documents that
+        were ingested, changed or removed since it was built."""
         self.check(dataset, name)
         previous = list(dataset.maintained_strategies)
+        strategy = self._registry.get(name)
         report: IndexReport | None = None
-        if not already_built and name not in previous:
-            try:
+        try:
+            if not already_built and name not in previous:
                 report = self.build(dataset, name)
-            except Exception:
+            with self._datasets.lock(dataset.id):
+                if name not in previous:
+                    report = _combine(report, self._reconcile(dataset, strategy))
+                self._datasets.set_strategies(dataset.id, name, [name])
+        except Exception as exc:
+            if isinstance(exc, StrategyIndexError) and report is not None:
+                exc.usage[:0] = report.usage  # the build's spend must reach the ledger too
+            if not already_built and name not in previous:
                 try:
-                    self._registry.get(name).drop(dataset)
+                    strategy.drop(dataset)
                 except Exception:
                     logger.warning("could not drop partial index of %r", name, exc_info=True)
-                raise
-        self._datasets.set_strategies(dataset.id, name, [name])
+            raise
         dataset.active_strategy = name
         dataset.maintained_strategies = [name]
         for old in previous:
             if old != name:
                 self._registry.get(old).drop(dataset)
         return report
+
+    def _reconcile(self, dataset: Dataset, strategy: RagStrategy) -> IndexReport | None:
+        """Called with the dataset locked: apply changes since `build` to the index."""
+        snapshot = self._snapshots.pop((dataset.id, strategy.name), None)
+        items = self._datasets.items(dataset.id)
+        if snapshot is None:
+            return strategy.index(dataset, items)
+        current = _fingerprints(items)
+        changed = [
+            item for item in items if snapshot.get(item.document_id) != current[item.document_id]
+        ]
+        gone = [document_id for document_id in snapshot if document_id not in current]
+        report: IndexReport | None = None
+        if changed:
+            report = strategy.add(dataset, changed)
+        if gone:
+            strategy.remove(dataset, gone)
+        return report
+
+
+def _fingerprints(items: Sequence[SourceItem]) -> dict[UUID, str]:
+    """What an index built from `items` depends on, per document: its text and tags."""
+    return {
+        item.document_id: hashlib.sha256(
+            json.dumps([item.text, sorted(item.acl_tags)]).encode()
+        ).hexdigest()
+        for item in items
+    }
+
+
+def _combine(first: IndexReport | None, second: IndexReport | None) -> IndexReport | None:
+    if first is None or second is None:
+        return first or second
+    return IndexReport(
+        documents=first.documents,
+        chunks=first.chunks,
+        usage=[*first.usage, *second.usage],
+        seconds=first.seconds + second.seconds,
+    )

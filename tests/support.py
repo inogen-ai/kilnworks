@@ -1,4 +1,5 @@
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
 from uuid import UUID, uuid4
 
 from kilnworks.adapters.llm.fake import FakeLLM
@@ -67,6 +68,10 @@ class InMemoryDatasets:
 
     def acl_signatures(self, dataset_id: UUID) -> set[tuple[str, ...]]:
         return {tuple(sorted(item.acl_tags)) for item in self._items.get(dataset_id, [])}
+
+    @contextmanager
+    def lock(self, dataset_id: UUID) -> Iterator[None]:
+        yield
 
     def add_item(self, dataset_name: str, item: SourceItem) -> None:
         self._items[self.get(dataset_name).id].append(item)

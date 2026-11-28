@@ -148,3 +148,6 @@ class DatasetStore(Protocol):
     def count_documents(self, dataset_id: UUID) -> int: ...  # every status
 
     def acl_signatures(self, dataset_id: UUID) -> set[tuple[str, ...]]: ...  # sorted tag tuples
+
+    # Serialises ingestion into a dataset with switching its strategy; held for the block.
+    def lock(self, dataset_id: UUID) -> AbstractContextManager[None]: ...

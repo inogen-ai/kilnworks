@@ -1,3 +1,4 @@
+from contextlib import contextmanager
 from uuid import uuid4
 
 import pytest
@@ -18,6 +19,7 @@ from kilnworks.core.strategies import (
     StrategyManager,
     StrategyRegistry,
     StrategyTraits,
+    TokenUsage,
 )
 from tests.support import InMemoryDatasets
 
@@ -111,6 +113,8 @@ class _Spy:
         self._fail = fail
         self.indexed = 0
         self.dropped = 0
+        self.added: list[list[SourceItem]] = []
+        self.removed: list[list] = []
 
     def availability(self):
         return Availability(ok=self._ok, reason="" if self._ok else f"{self.name} is offline")
@@ -120,6 +124,14 @@ class _Spy:
         if self._fail:
             raise RuntimeError("boom")
         return IndexReport(documents=len(items))
+
+    def add(self, dataset, items):
+        self.added.append(list(items))
+        usage = [TokenUsage(kind="embedding", model="m", input_tokens=5 * len(items))]
+        return IndexReport(documents=len(items), usage=usage)
+
+    def remove(self, dataset, document_ids):
+        self.removed.append(list(document_ids))
 
     def drop(self, dataset):
         self.dropped += 1
@@ -180,8 +192,10 @@ def test_activate_already_built_does_not_reindex():
     old, new = _Spy("vector"), _Spy("new")
     manager, datasets, ds = _manager(old, new)
     _with_item(datasets)
+    manager.build(ds, "new")
     assert manager.activate(ds, "new", already_built=True) is None
-    assert new.indexed == 0 and old.dropped == 1
+    assert new.indexed == 1 and old.dropped == 1
+    assert (new.added, new.removed) == ([], [])
     assert datasets.get("default").active_strategy == "new"
 
 
@@ -253,3 +267,99 @@ def test_check_raises_before_any_build():
         manager.check(ds, "new")
     _with_item(datasets)
     manager.check(ds, "new")
+
+
+def _item_in(datasets, title, text="x"):
+    item = SourceItem(
+        document_id=uuid4(), source_uri=title, title=title, text=text, acl_tags=["public"]
+    )
+    datasets.add_item("default", item)
+    return item
+
+
+def test_activate_adds_documents_ingested_after_the_build():
+    old, new = _Spy("vector"), _Spy("new")
+    manager, datasets, ds = _manager(old, new)
+    _item_in(datasets, "a")
+    manager.build(ds, "new")
+    late = _item_in(datasets, "b")
+    report = manager.activate(ds, "new", already_built=True)
+    assert [[i.document_id for i in batch] for batch in new.added] == [[late.document_id]]
+    assert new.removed == []
+    assert report is not None and report.usage == [
+        TokenUsage(kind="embedding", model="m", input_tokens=5)
+    ]
+    assert datasets.get("default").active_strategy == "new"
+
+
+def test_activate_re_adds_documents_changed_after_the_build():
+    old, new = _Spy("vector"), _Spy("new")
+    manager, datasets, ds = _manager(old, new)
+    item = _item_in(datasets, "a", text="first version")
+    _item_in(datasets, "b")
+    manager.build(ds, "new")
+    datasets._items[ds.id][0] = item.model_copy(update={"text": "second version"})
+    manager.activate(ds, "new", already_built=True)
+    assert [[i.text for i in batch] for batch in new.added] == [["second version"]]
+    assert new.removed == []
+
+
+def test_activate_re_adds_documents_whose_tags_changed_after_the_build():
+    old, new = _Spy("vector"), _Spy("new")
+    manager, datasets, ds = _manager(old, new)
+    item = _item_in(datasets, "a")
+    manager.build(ds, "new")
+    datasets._items[ds.id][0] = item.model_copy(update={"acl_tags": ["staff"]})
+    manager.activate(ds, "new", already_built=True)
+    assert [[i.acl_tags for i in batch] for batch in new.added] == [[["staff"]]]
+
+
+def test_activate_removes_documents_deleted_after_the_build():
+    old, new = _Spy("vector"), _Spy("new")
+    manager, datasets, ds = _manager(old, new)
+    _item_in(datasets, "a")
+    gone = _item_in(datasets, "b")
+    manager.build(ds, "new")
+    datasets._items[ds.id].remove(gone)
+    manager.activate(ds, "new", already_built=True)
+    assert new.added == []
+    assert new.removed == [[gone.document_id]]
+
+
+def test_activate_unchanged_dataset_reconciles_nothing():
+    old, new = _Spy("vector"), _Spy("new")
+    manager, datasets, ds = _manager(old, new)
+    _item_in(datasets, "a")
+    manager.activate(ds, "new")
+    assert (new.indexed, new.added, new.removed) == (1, [], [])
+
+
+def test_activate_already_built_without_a_snapshot_rebuilds_fully():
+    old, new = _Spy("vector"), _Spy("new")
+    manager, datasets, ds = _manager(old, new)
+    _item_in(datasets, "a")
+    manager.activate(ds, "new", already_built=True)
+    assert new.indexed == 1
+    assert datasets.get("default").active_strategy == "new"
+
+
+def test_activate_reconciles_inside_the_dataset_lock():
+    events: list[str] = []
+    old, new = _Spy("vector"), _Spy("new")
+    manager, datasets, ds = _manager(old, new)
+    _item_in(datasets, "a")
+    manager.build(ds, "new")
+    _item_in(datasets, "b")
+
+    @contextmanager
+    def lock(dataset_id):
+        events.append("lock")
+        yield
+        events.append("unlock")
+
+    datasets.lock = lock
+    original_add, original_drop = new.add, old.drop
+    new.add = lambda d, items: events.append("add") or original_add(d, items)
+    old.drop = lambda d: events.append("drop") or original_drop(d)
+    manager.activate(ds, "new", already_built=True)
+    assert events == ["lock", "add", "unlock", "drop"]

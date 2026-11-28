@@ -1,3 +1,5 @@
+import threading
+
 import pytest
 
 from kilnworks.adapters.pg_datasets import PgDatasetStore
@@ -5,6 +7,7 @@ from kilnworks.adapters.pgvector_store import PgVectorStore
 from kilnworks.core.errors import UnknownDataset
 from kilnworks.core.models import Document
 from kilnworks.core.strategies import DEFAULT_DATASET_ID
+from kilnworks.db.connection import connect
 
 
 def _ready_doc(vectors, uri, title, text, tags=("public",), dataset_id=DEFAULT_DATASET_ID):
@@ -83,3 +86,64 @@ def test_count_documents_counts_every_status_within_the_dataset(conn):
     _ready_doc(vectors, "file:///o.md", "O", "t", dataset_id=other.id)
     assert store.count_documents(DEFAULT_DATASET_ID) == 3
     assert store.count_documents(other.id) == 1
+
+
+def _lock_in_thread(pg_url, dataset_id):
+    """Start a thread that takes the dataset lock on its own connection; the returned
+    event is set once it holds the lock."""
+    acquired = threading.Event()
+    other = connect(pg_url)
+
+    def take():
+        try:
+            with PgDatasetStore(other).lock(dataset_id):
+                acquired.set()
+        finally:
+            other.close()
+
+    thread = threading.Thread(target=take, daemon=True)
+    thread.start()
+    return acquired, thread
+
+
+def test_lock_blocks_another_connection_until_released(conn, pg_url):
+    store = PgDatasetStore(conn)
+    with store.lock(DEFAULT_DATASET_ID):
+        acquired, thread = _lock_in_thread(pg_url, DEFAULT_DATASET_ID)
+        assert not acquired.wait(0.5)
+    assert acquired.wait(5)
+    thread.join(5)
+
+
+def test_lock_on_one_dataset_does_not_block_another(conn, pg_url):
+    store = PgDatasetStore(conn)
+    other = store.create("other")
+    with store.lock(DEFAULT_DATASET_ID):
+        acquired, thread = _lock_in_thread(pg_url, other.id)
+        assert acquired.wait(5)
+    thread.join(5)
+
+
+def test_nested_lock_lasts_until_the_outer_transaction_commits(conn, pg_url):
+    store = PgDatasetStore(conn)
+    with conn.transaction():
+        with store.lock(DEFAULT_DATASET_ID):
+            pass
+        acquired, thread = _lock_in_thread(pg_url, DEFAULT_DATASET_ID)
+        assert not acquired.wait(0.5)
+    assert acquired.wait(5)
+    thread.join(5)
+
+
+def test_nested_lock_is_released_when_the_outer_transaction_rolls_back(conn, pg_url):
+    store = PgDatasetStore(conn)
+    with pytest.raises(RuntimeError):
+        with conn.transaction():
+            with store.lock(DEFAULT_DATASET_ID):
+                store.create("rolled-back")
+                raise RuntimeError("boom")
+    acquired, thread = _lock_in_thread(pg_url, DEFAULT_DATASET_ID)
+    assert acquired.wait(5)
+    thread.join(5)
+    with pytest.raises(UnknownDataset):
+        store.get("rolled-back")

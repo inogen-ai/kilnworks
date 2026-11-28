@@ -1,4 +1,6 @@
-from collections.abc import Sequence
+import hashlib
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
 from uuid import UUID, uuid4
 
 import psycopg
@@ -14,6 +16,12 @@ def _dataset(row) -> Dataset:
     return Dataset(
         id=row[0], name=row[1], active_strategy=row[2], maintained_strategies=list(row[3])
     )
+
+
+def _lock_key(dataset_id: UUID) -> int:
+    """A stable signed 64-bit advisory-lock key for one dataset."""
+    digest = hashlib.blake2b(b"kilnworks-dataset:" + dataset_id.bytes, digest_size=8).digest()
+    return int.from_bytes(digest, "big", signed=True)
 
 
 class PgDatasetStore:
@@ -91,3 +99,12 @@ class PgDatasetStore:
             (dataset_id,),
         ).fetchall()
         return {tuple(r[0]) for r in rows}
+
+    @contextmanager
+    def lock(self, dataset_id: UUID) -> Iterator[None]:
+        """Hold a transaction-scoped advisory lock on the dataset for the block. Inside an
+        open transaction on this connection the block is a savepoint and the lock lasts
+        until that outer transaction ends."""
+        with self._conn.transaction():
+            self._conn.execute("SELECT pg_advisory_xact_lock(%s)", (_lock_key(dataset_id),))
+            yield

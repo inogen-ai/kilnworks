@@ -1,3 +1,4 @@
+import threading
 from pathlib import Path
 
 import pytest
@@ -15,6 +16,7 @@ from kilnworks.core.errors import UnknownDataset
 from kilnworks.core.ingestion import IngestionService
 from kilnworks.core.models import Document
 from kilnworks.core.ports import MediaExtractor
+from kilnworks.db.connection import connect
 from kilnworks.core.strategies import (
     DEFAULT_DATASET_ID,
     Availability,
@@ -533,3 +535,68 @@ def test_strategy_failure_rolls_back_document_and_previous_version_survives(conn
     assert (status, content) == ("ready", "version one content")
     assert "spy exploded" in error
     assert conn.execute("SELECT text FROM chunks").fetchall() == [("version one content",)]
+
+
+class SwitchingSource:
+    """Switches the dataset's strategies after `ingest` has started, just before the
+    document is handed over, the way a `compare --apply` finishing mid-ingest would."""
+
+    def __init__(self, switch, docs):
+        self._switch = switch
+        self._docs = docs
+
+    def documents(self):
+        self._switch()
+        yield from self._docs
+
+
+def test_ingest_uses_the_strategies_current_when_the_document_is_processed(conn):
+    datasets = PgDatasetStore(conn)
+    reports = datasets.create("reports")
+    spy = SpyStrategy()
+    source = SwitchingSource(
+        lambda: datasets.set_strategies(reports.id, "spy", ["spy"]), [_doc()]
+    )
+    report = _service(conn, [_vector(conn), spy]).ingest(source, dataset="reports")
+    assert report.succeeded == 1
+    assert len(spy.added) == 1
+    assert spy.added[0][0].active_strategy == "spy"
+    assert conn.execute("SELECT count(*) FROM chunks").fetchone()[0] == 0
+    assert _chunk_count(conn, "file:///a.md") == 99
+
+
+def test_ingest_acl_check_uses_the_strategies_current_when_the_document_is_processed(conn):
+    datasets = PgDatasetStore(conn)
+    reports = datasets.create("reports")
+    datasets.set_strategies(reports.id, "vector", ["vector", "spy"])
+    blind = SpyStrategy(traits=StrategyTraits(enforces_acl=False))
+    service = _service(conn, [_vector(conn), blind])
+    first = ListSource([_doc(uri="file:///first.md", tags=("a",))])
+    assert service.ingest(first, dataset="reports").succeeded == 1
+    source = SwitchingSource(
+        lambda: datasets.set_strategies(reports.id, "vector", ["vector"]),
+        [_doc(uri="file:///second.md", tags=("b",))],
+    )
+    report = service.ingest(source, dataset="reports")
+    assert report.failed == []
+    assert report.succeeded == 1
+
+
+def test_ingest_waits_for_the_dataset_lock(conn, pg_url):
+    datasets = PgDatasetStore(conn)
+    holder = connect(pg_url)
+    done = threading.Event()
+    service = _service(conn)
+
+    def run():
+        service.ingest(ListSource([_doc()]))
+        done.set()
+
+    with PgDatasetStore(holder).lock(DEFAULT_DATASET_ID):
+        thread = threading.Thread(target=run, daemon=True)
+        thread.start()
+        assert not done.wait(0.5)
+    assert done.wait(10)
+    thread.join(5)
+    holder.close()
+    assert datasets.items(DEFAULT_DATASET_ID)[0].text == "alpha content here"

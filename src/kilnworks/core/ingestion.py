@@ -38,7 +38,6 @@ class IngestionService:
         dataset: str = DEFAULT_DATASET,
     ) -> IngestReport:
         target = self._datasets.get(dataset)  # UnknownDataset before the source is read
-        maintained = [self._strategies.get(name) for name in target.maintained_strategies]
         report = IngestReport()
         for item in self._safe_documents(source, report):
             if isinstance(item, SourceFailure):
@@ -49,18 +48,25 @@ class IngestionService:
             reports: dict[str, IndexReport] = {}
             failed_usage: list[TokenUsage] = []
             try:
-                self._check_acl(target, maintained, doc)
-                self._check_token_cap(maintained, doc)
-                with self._store.transaction():
-                    doc_id = self._store.upsert_document(doc, target.id)
+                with self._store.transaction(), self._datasets.lock(target.id):
+                    # Re-read under the lock (held until this document commits) so a
+                    # strategy switch that finished meanwhile is honoured, and a switch
+                    # in progress sees this document once it commits.
+                    current = self._datasets.get(dataset)
+                    maintained = [
+                        self._strategies.get(name) for name in current.maintained_strategies
+                    ]
+                    self._check_acl(current, maintained, doc)
+                    self._check_token_cap(maintained, doc)
+                    doc_id = self._store.upsert_document(doc, current.id)
                     source_item = _source_item(doc, doc_id)
                     for strategy in maintained:
                         try:
-                            reports[strategy.name] = strategy.add(target, [source_item])
+                            reports[strategy.name] = strategy.add(current, [source_item])
                         except StrategyIndexError as exc:
                             failed_usage = exc.usage
                             raise
-                    active = reports.get(target.active_strategy)
+                    active = reports.get(current.active_strategy)
                     self._store.merge_document_metadata(
                         doc_id, {"chunk_count": active.chunks if active else 0}
                     )
