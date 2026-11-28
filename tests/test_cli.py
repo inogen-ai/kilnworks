@@ -8,7 +8,9 @@ import psycopg
 import pytest
 from typer.testing import CliRunner
 
+from kilnworks.adapters.llm.fake import FakeLLM
 from kilnworks.adapters.strategies.contextual import ContextualStrategy
+import kilnworks.cli as cli_module
 from kilnworks.cli import app
 from kilnworks.core.strategies import StrategyIndexError, TokenUsage
 from kilnworks.db.connection import connect
@@ -635,7 +637,7 @@ def test_python_dash_m_registers_every_command():
         capture_output=True, text=True, cwd=REPO_ROOT, timeout=60,
     )
     assert result.returncode == 0, result.stderr
-    for name in ("compare", "dataset", "ingest", "eval"):
+    for name in ("compare", "dataset", "ingest", "eval", "evalset"):
         assert name in result.stdout
 
 
@@ -651,3 +653,72 @@ def test_compare_with_two_strategies_budget_and_principal(pg_url, tmp_path, monk
     assert result.exit_code == 0, result.output
     comparison = Comparison.model_validate_json((report / "report.json").read_text())
     assert [r.strategy for r in comparison.results] == ["vector", "fake-echo"]
+
+
+def test_evalset_generate_cli_refuses_to_overwrite(pg_url, tmp_path, monkeypatch):
+    _fake_env(monkeypatch, pg_url, tmp_path)
+    target = tmp_path / "out.jsonl"
+    target.write_text("keep")
+    result = runner.invoke(app, ["evalset", "generate", "-o", str(target)])
+    assert result.exit_code == 1
+    assert f"{target} already exists; use --force to overwrite" in result.output
+    assert target.read_text() == "keep"
+
+
+def test_evalset_generate_rejects_non_positive_n(pg_url, tmp_path, monkeypatch):
+    _fake_env(monkeypatch, pg_url, tmp_path)
+    result = runner.invoke(app, ["evalset", "generate", "-n", "0"])
+    assert result.exit_code == 1 and "-n must be at least 1" in result.output
+
+
+def test_evalset_generate_empty_dataset_and_unknown_dataset(pg_url, tmp_path, monkeypatch):
+    _fake_env(monkeypatch, pg_url, tmp_path)
+    empty = runner.invoke(app, ["evalset", "generate"])
+    assert empty.exit_code == 1 and "dataset 'default' has no documents" in empty.output
+    unknown = runner.invoke(app, ["evalset", "generate", "--dataset", "nope"])
+    assert unknown.exit_code == 1 and "unknown dataset 'nope'" in unknown.output
+
+
+def test_evalset_generate_reports_unusable_model_output_and_records_usage(
+    pg_url, tmp_path, monkeypatch
+):
+    questions = _compare_env(monkeypatch, pg_url, tmp_path)
+    assert questions.exists()
+    out = tmp_path / "gen.jsonl"
+    # the fake provider's canned reply is not JSON, so nothing is usable
+    result = runner.invoke(app, ["evalset", "generate", "-n", "3", "-o", str(out)])
+    assert result.exit_code == 1
+    assert "the model produced no usable questions" in result.output
+    assert not out.exists()
+    conn = connect(pg_url)
+    try:
+        row = conn.execute(
+            "SELECT count(*) FROM cost_events WHERE context = 'eval' AND kind = 'chat'"
+        ).fetchone()
+    finally:
+        conn.close()
+    assert row[0] == 3
+
+
+def test_evalset_generate_writes_reviewable_file_and_reports_shortfall(
+    pg_url, tmp_path, monkeypatch
+):
+    _compare_env(monkeypatch, pg_url, tmp_path)
+    original = cli_module._services_or_exit
+
+    def with_scripted_llm():
+        services = original()
+        services.llm = FakeLLM('{"question": "Same question?", "expected_answer": "An answer."}')
+        return services
+
+    monkeypatch.setattr(cli_module, "_services_or_exit", with_scripted_llm)
+    out = tmp_path / "gen.jsonl"
+    result = runner.invoke(app, ["evalset", "generate", "-n", "4", "-o", str(out)])
+    assert result.exit_code == 0, result.output
+    assert f"Wrote 1 question(s) to {out}. Review and edit them before running compare." in (
+        result.output.replace("\n", " ")
+    )
+    assert "3 could not be generated." in result.output
+    assert len(out.read_text().splitlines()) == 1
+    again = runner.invoke(app, ["evalset", "generate", "-n", "4", "-o", str(out), "--force"])
+    assert again.exit_code == 0, again.output

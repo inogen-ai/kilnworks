@@ -200,9 +200,9 @@ class StrategyManager:
         if reason:
             raise StrategyNotDeployable(reason)
         if name not in dataset.maintained_strategies:
-            self._check_ready(dataset)
+            self.check_ready(dataset)
 
-    def _check_ready(self, dataset: Dataset) -> None:
+    def check_ready(self, dataset: Dataset) -> None:
         missing = self._datasets.missing_content(dataset.id)
         if missing > 0:
             raise DatasetNotReady(
@@ -214,7 +214,7 @@ class StrategyManager:
 
     def build(self, dataset: Dataset, name: str) -> IndexReport:
         strategy = self._registry.get(name)
-        self._check_ready(dataset)
+        self.check_ready(dataset)
         return strategy.index(dataset, self._datasets.items(dataset.id))
 
     def activate(

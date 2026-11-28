@@ -26,7 +26,7 @@ from kilnworks.adapters.strategies.hybrid import HybridStrategy
 from kilnworks.core.chunking import HeadingAwareChunker
 from kilnworks.core.connectors import ConnectorRegistry
 from kilnworks.core.ingestion import IngestionService
-from kilnworks.core.ports import MediaExtractor, Transcriber, VisionExtractor
+from kilnworks.core.ports import LLMProvider, MediaExtractor, Transcriber, VisionExtractor
 from kilnworks.core.query import (
     NO_ANSWER_TEXT,
     SYSTEM_PROMPT,
@@ -55,6 +55,7 @@ class Services:
     strategies: StrategyRegistry
     manager: StrategyManager
     cost: LedgerCostRecorder
+    llm: LLMProvider
 
 
 MAX_EMBEDDING_DIMENSIONS = 2000
@@ -408,6 +409,7 @@ def build_services_prepared(settings: Settings, conn) -> Services:
         strategies=strategies,
         manager=StrategyManager(strategies, datasets),
         cost=cost,
+        llm=llm,
     )
 
 

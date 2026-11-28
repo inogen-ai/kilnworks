@@ -17,7 +17,8 @@ from kilnworks.core.errors import (
 from kilnworks.core.strategies import DEFAULT_DATASET, Dataset, StrategyIndexError, TokenUsage
 from kilnworks.db.connection import connect, init_db
 from kilnworks.evals.compare import check_cases, no_runnable_message
-from kilnworks.evals.dataset import load_cases
+from kilnworks.evals.dataset import dump_cases, load_cases
+from kilnworks.evals.generate import NoUsableQuestions, generate_cases
 from kilnworks.evals.report import render_table, write_report
 from kilnworks.evals.runner import EvalRunner
 from kilnworks.settings import Settings
@@ -35,6 +36,8 @@ from kilnworks.wiring import (
 app = typer.Typer(help="Kilnworks: production-grade RAG knowledge assistant.")
 dataset_app = typer.Typer(help="Create and inspect datasets.")
 app.add_typer(dataset_app, name="dataset")
+evalset_app = typer.Typer(help="Generate question sets for compare.")
+app.add_typer(evalset_app, name="evalset")
 
 DATASET_OPTION = typer.Option(DEFAULT_DATASET, "--dataset", help="Dataset name")
 
@@ -421,6 +424,50 @@ def compare_command(
     typer.echo(f"Wrote {md_path}")
     if apply and not comparison.applied:
         _die("--apply was requested but nothing was applied.")
+
+
+def _record_usage(services: Services, usage: list[TokenUsage]) -> None:
+    for u in usage:
+        if u.input_tokens or u.output_tokens:
+            services.cost.record_cost(u.kind, u.model, u.input_tokens, u.output_tokens, "eval")
+
+
+@evalset_app.command("generate")
+def evalset_generate(
+    dataset: str = DATASET_OPTION,
+    n: int = typer.Option(40, "-n", help="Number of questions to ask the model for."),
+    output: Path | None = typer.Option(
+        None, "-o", "--output", help="Output file (default: evalset-DATASET.jsonl)."
+    ),
+    seed: int = typer.Option(0, "--seed", help="Seed for choosing documents and excerpts."),
+    force: bool = typer.Option(False, "--force", help="Overwrite an existing output file."),
+) -> None:
+    """Generate questions with reference answers from a dataset's documents."""
+    if n < 1:
+        _die("-n must be at least 1")
+    path = output or Path(f"evalset-{dataset}.jsonl")
+    if path.exists() and not force:
+        _die(f"{path} already exists; use --force to overwrite")
+    services = _services_or_exit()
+    try:
+        ds = services.datasets.get(dataset)
+        services.manager.check_ready(ds)
+        cases, usage = generate_cases(services.datasets.items(ds.id), services.llm, n, seed)
+    except UnknownDataset:
+        _unknown_dataset(dataset)
+    except NoUsableQuestions as exc:
+        _record_usage(services, exc.usage)
+        _die(str(exc))
+    except (ValueError, DatasetNotReady, ProviderError) as exc:
+        _die(str(exc))
+    _record_usage(services, usage)
+    dump_cases(cases, path)
+    typer.echo(
+        f"Wrote {len(cases)} question(s) to {path}. "
+        "Review and edit them before running compare."
+    )
+    if len(cases) < n:
+        typer.echo(f"{n - len(cases)} could not be generated.")
 
 
 if __name__ == "__main__":
