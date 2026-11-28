@@ -1,5 +1,7 @@
 import pytest
 
+from kilnworks.adapters.llm.anthropic import AnthropicChat
+from kilnworks.adapters.llm.openai import OpenAIChat
 from kilnworks.adapters.media.fake import FakeTranscriber, FakeVisionExtractor
 from kilnworks.adapters.media.transcribe_local import LocalWhisper
 from kilnworks.adapters.media.transcribe_openai import OpenAIWhisper
@@ -7,14 +9,18 @@ from kilnworks.adapters.media.vision_anthropic import AnthropicVision
 from kilnworks.adapters.media.vision_ollama import OllamaVision
 from kilnworks.adapters.media.vision_openai import OpenAIVision
 from kilnworks.db.connection import connect, init_db
+from kilnworks.evals.judge import LLMJudge, SubstringJudge
 from kilnworks.evals.runner import parse_verdict
 from kilnworks.settings import Settings
 from kilnworks.wiring import (
+    build_compare_judge,
     build_judge,
     build_media_extractor,
+    build_price_table,
     build_services,
     build_services_prepared,
     build_services_with_conn,
+    validate_provider_settings,
 )
 
 
@@ -526,3 +532,83 @@ def test_real_providers_do_not_register_fake_strategies(pg_url):
     )
     assert services.strategies.names() == ["vector", "hybrid", "contextual"]
     conn.close()
+
+
+def test_judge_provider_without_model_is_rejected(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    with pytest.raises(ValueError, match="must be set together"):
+        validate_provider_settings(
+            Settings(openai_api_key="sk", judge_provider="openai", judge_model="")
+        )
+    with pytest.raises(ValueError, match="must be set together"):
+        validate_provider_settings(Settings(openai_api_key="sk", judge_model="gpt-4o"))
+
+
+def test_unknown_judge_provider_is_rejected(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    with pytest.raises(ValueError, match="unknown judge provider: 'cohere'"):
+        validate_provider_settings(
+            Settings(openai_api_key="sk", judge_provider="cohere", judge_model="x")
+        )
+
+
+def test_judge_provider_needs_its_api_key(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    with pytest.raises(ValueError, match="KILNWORKS_ANTHROPIC_API_KEY"):
+        validate_provider_settings(
+            Settings(
+                openai_api_key="sk", judge_provider="anthropic", judge_model="claude-x"
+            )
+        )
+
+
+def test_compare_judge_is_substring_under_fake_providers(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    judge = build_compare_judge(Settings(fake_providers=True))
+    assert isinstance(judge, SubstringJudge) and judge.self_judged is False
+
+
+def test_compare_judge_is_self_judged_when_no_judge_provider(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    judge = build_compare_judge(Settings(openai_api_key="sk"))
+    assert isinstance(judge, LLMJudge) and judge.self_judged is True
+
+
+def test_compare_judge_uses_the_judge_model_when_set(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    judge = build_compare_judge(
+        Settings(
+            openai_api_key="sk",
+            anthropic_api_key="ak",
+            judge_provider="anthropic",
+            judge_model="claude-judge-test",
+        )
+    )
+    assert judge.self_judged is False
+    assert isinstance(judge._llm, AnthropicChat)
+    assert judge._llm._model == "claude-judge-test"
+
+
+def test_build_judge_uses_the_judge_model_when_set(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    llm = build_judge(
+        Settings(openai_api_key="sk", judge_provider="openai", judge_model="gpt-judge-test")
+    )
+    assert isinstance(llm, OpenAIChat) and llm._model == "gpt-judge-test"
+
+
+def test_price_table_treats_fakes_and_ollama_models_as_free(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    table = build_price_table(
+        Settings(chat_provider="ollama", embedding_provider="ollama", openai_api_key="")
+    )
+    for model in ("fake", "fake-embedder", "llama3.2", "nomic-embed-text"):
+        assert table.cost(model, 10**6) == 0.0
+    openai_only = build_price_table(Settings(openai_api_key="sk"))
+    assert openai_only.cost("llama3.2", 10) is None
+
+
+def test_price_table_applies_overrides(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    table = build_price_table(Settings(model_prices='{"m": [1, 2]}'))
+    assert table.cost("m", 10**6, 10**6) == 3.0

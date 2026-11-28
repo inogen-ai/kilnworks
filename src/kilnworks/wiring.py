@@ -35,7 +35,9 @@ from kilnworks.core.query import (
 )
 from kilnworks.core.strategies import RagStrategy, StrategyRegistry
 from kilnworks.costmeter import PgCostLedger
+from kilnworks.costmeter.prices import PriceTable, load_price_table
 from kilnworks.db.connection import connect
+from kilnworks.evals.judge import Judge, LLMJudge, SubstringJudge
 from kilnworks.settings import Settings
 
 logger = logging.getLogger(__name__)
@@ -85,8 +87,18 @@ def validate_provider_settings(settings: Settings) -> None:
         raise ValueError(
             "KILNWORKS_OIDC_ISSUER and KILNWORKS_OIDC_CLIENT_ID must be set together"
         )
+    if bool(settings.judge_provider) != bool(settings.judge_model):
+        raise ValueError(
+            "KILNWORKS_JUDGE_PROVIDER and KILNWORKS_JUDGE_MODEL must be set together"
+        )
     if settings.fake_providers:
         return
+    if settings.judge_provider and settings.judge_provider not in (
+        "openai",
+        "anthropic",
+        "ollama",
+    ):
+        raise ValueError(f"unknown judge provider: {settings.judge_provider!r}")
     if settings.embedding_provider not in ("openai", "ollama"):
         raise ValueError(f"unknown embedding provider: {settings.embedding_provider!r}")
     if settings.chat_provider not in ("openai", "anthropic", "ollama"):
@@ -99,6 +111,7 @@ def validate_provider_settings(settings: Settings) -> None:
         )
     uses_openai = (
         settings.chat_provider == "openai"
+        or settings.judge_provider == "openai"
         or settings.embedding_provider == "openai"
         or settings.vision_provider == "openai"
         or settings.transcription_provider == "openai"
@@ -108,7 +121,9 @@ def validate_provider_settings(settings: Settings) -> None:
             "KILNWORKS_OPENAI_API_KEY is not set; set it or use KILNWORKS_FAKE_PROVIDERS=true"
         )
     uses_anthropic = (
-        settings.chat_provider == "anthropic" or settings.vision_provider == "anthropic"
+        settings.chat_provider == "anthropic"
+        or settings.judge_provider == "anthropic"
+        or settings.vision_provider == "anthropic"
     )
     if uses_anthropic and not settings.anthropic_api_key:
         raise ValueError(
@@ -168,25 +183,28 @@ def _build_embedder(settings: Settings):
     raise ValueError(f"unknown embedding provider: {settings.embedding_provider!r}")
 
 
-def _build_llm(settings: Settings):
+def _build_llm(settings: Settings, provider: str | None = None, model: str | None = None):
+    """Build a chat LLM. With no arguments: the configured chat provider and model. A
+    judge passes its own provider and model; API keys and base URLs are shared."""
     if settings.fake_providers:
         return FakeLLM()
-    if settings.chat_provider == "openai":
-        return OpenAIChat(api_key=settings.openai_api_key, model=settings.chat_model)
-    if settings.chat_provider == "anthropic":
+    provider = provider or settings.chat_provider
+    if provider == "openai":
+        return OpenAIChat(api_key=settings.openai_api_key, model=model or settings.chat_model)
+    if provider == "anthropic":
         return AnthropicChat(
             api_key=settings.anthropic_api_key,
-            model=settings.anthropic_model,
+            model=model or settings.anthropic_model,
             max_tokens=settings.anthropic_max_tokens,
         )
-    if settings.chat_provider == "ollama":
+    if provider == "ollama":
         return OllamaChat(
             base_url=settings.ollama_base_url,
-            model=settings.ollama_chat_model,
+            model=model or settings.ollama_chat_model,
             num_ctx=settings.ollama_num_ctx,
             timeout=settings.ollama_timeout_seconds,
         )
-    raise ValueError(f"unknown chat provider: {settings.chat_provider!r}")
+    raise ValueError(f"unknown chat provider: {provider!r}")
 
 
 def _chat_model_name(settings: Settings) -> str:
@@ -272,7 +290,26 @@ def build_judge(settings: Settings):
     """Build the LLM used to judge answer faithfulness for `kilnworks eval`."""
     if settings.fake_providers:
         return FakeLLM(reply="YES — the context fully supports the answer. [1]")
+    if settings.judge_provider:
+        return _build_llm(settings, settings.judge_provider, settings.judge_model)
     return _build_llm(settings)
+
+
+def build_compare_judge(settings: Settings) -> Judge:
+    """The judge for strategy comparisons: offline substring matching under fake
+    providers, else an LLM (the chat model unless a judge model is configured)."""
+    if settings.fake_providers:
+        return SubstringJudge()
+    return LLMJudge(build_judge(settings), self_judged=not settings.judge_provider)
+
+
+def build_price_table(settings: Settings) -> PriceTable:
+    free = ["fake", "fake-embedder"]
+    if settings.chat_provider == "ollama":
+        free.append(settings.ollama_chat_model)
+    if settings.embedding_provider == "ollama":
+        free.append(settings.ollama_embedding_model)
+    return load_price_table(settings.model_prices, free_models=free)
 
 
 def build_connector_registry(settings: Settings) -> ConnectorRegistry:

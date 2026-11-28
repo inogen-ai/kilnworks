@@ -83,3 +83,11 @@ def test_oidc_enabled_requires_both_issuer_and_client_id(monkeypatch, tmp_path):
     assert (
         Settings(oidc_issuer="https://idp.test", oidc_client_id="abc").oidc_enabled is True
     )
+
+
+def test_judge_and_price_settings_default_to_empty(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    settings = Settings()
+    assert settings.judge_provider == ""
+    assert settings.judge_model == ""
+    assert settings.model_prices == ""

@@ -55,6 +55,11 @@ class Settings(BaseSettings):
     # 0 disables the cap; otherwise a document whose LLM indexing would need more tokens
     # than this is rejected by strategies that call an LLM at index time.
     max_index_tokens_per_document: int = 0
+    # Optional separate model for judging answers; both or neither.
+    judge_provider: str = ""
+    judge_model: str = ""
+    # JSON {"model": [usd_per_million_input, usd_per_million_output]} overriding built-ins.
+    model_prices: str = ""
 
     @property
     def oidc_enabled(self) -> bool:
