@@ -83,3 +83,10 @@ def test_oversize_media_fails_but_sibling_still_succeeds(tmp_path):
     by_kind = {type(item).__name__: item for item in items}
     assert "KILNWORKS_MAX_MEDIA_BYTES" in by_kind["SourceFailure"].error
     assert by_kind["Document"].text == "still here"
+
+
+def test_documents_carry_resolved_original_path(tmp_path):
+    (tmp_path / "sub").mkdir()
+    (tmp_path / "sub" / "a.md").write_text("alpha")
+    items = list(LocalFolderSource(tmp_path).documents())
+    assert items[0].original_path == str((tmp_path / "sub" / "a.md").resolve())

@@ -85,10 +85,7 @@ class PgVectorStore:
                 doc.original_path,
             ),
         ).fetchone()
-        doc_id = row[0]
-        # Kept until IngestionService moves to strategies (Task 5).
-        self._conn.execute("DELETE FROM chunks WHERE document_id = %s", (doc_id,))
-        return doc_id
+        return row[0]
 
     def merge_document_metadata(self, document_id: UUID, extra: dict[str, object]) -> None:
         self._conn.execute(

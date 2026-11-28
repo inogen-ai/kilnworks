@@ -42,6 +42,7 @@ def test_reingest_same_source_uri_replaces_chunks(conn):
         [Chunk(document_id=first_id, ordinal=0, text="old text")],
         embedder.embed(["old text"]).vectors,
     )
+    store.delete_chunks(DEFAULT_DATASET_ID, "vector", [first_id])
     second_id = store.upsert_document(
         Document(source_uri="file:///same.md", title="v2", text="new text")
     )

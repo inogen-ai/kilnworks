@@ -30,4 +30,5 @@ class SingleFileSource:
             acl_tags=self._acl_tags,
             extraction_usage=parsed.usage,
             metadata=parsed.metadata,
+            original_path=str(self._path.resolve()),
         )

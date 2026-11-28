@@ -17,12 +17,15 @@ from kilnworks.adapters.media.transcribe_openai import OpenAIWhisper
 from kilnworks.adapters.media.vision_anthropic import AnthropicVision
 from kilnworks.adapters.media.vision_ollama import OllamaVision
 from kilnworks.adapters.media.vision_openai import OpenAIVision
+from kilnworks.adapters.pg_datasets import PgDatasetStore
 from kilnworks.adapters.pgvector_store import PgVectorStore
+from kilnworks.adapters.strategies.chunked import ChunkStrategy
 from kilnworks.core.chunking import HeadingAwareChunker
 from kilnworks.core.connectors import ConnectorRegistry
 from kilnworks.core.ingestion import IngestionService
 from kilnworks.core.ports import MediaExtractor, Transcriber, VisionExtractor
 from kilnworks.core.query import QueryService
+from kilnworks.core.strategies import StrategyRegistry
 from kilnworks.costmeter import PgCostLedger
 from kilnworks.db.connection import connect
 from kilnworks.settings import Settings
@@ -298,9 +301,10 @@ def build_services_prepared(settings: Settings, conn) -> Services:
     llm = _build_llm(settings)
     media = build_media_extractor(settings)
     registry = build_connector_registry(settings)
+    strategies = StrategyRegistry([ChunkStrategy(store, HeadingAwareChunker(), embedder, llm)])
     return Services(
         ingestion=IngestionService(
-            store=store, chunker=HeadingAwareChunker(), embedder=embedder, cost=cost
+            store=store, datasets=PgDatasetStore(conn), strategies=strategies, cost=cost
         ),
         query=QueryService(
             embedder, store, llm, cost=cost,

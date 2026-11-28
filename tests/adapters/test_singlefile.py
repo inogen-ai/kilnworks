@@ -46,3 +46,9 @@ def test_image_without_provider_yields_actionable_failure(tmp_path):
     assert len(items) == 1
     assert isinstance(items[0], SourceFailure)
     assert "KILNWORKS_VISION_PROVIDER" in items[0].error
+
+
+def test_document_carries_resolved_original_path(tmp_path):
+    (tmp_path / "note.md").write_text("hello")
+    items = list(SingleFileSource(tmp_path / "note.md").documents())
+    assert items[0].original_path == str((tmp_path / "note.md").resolve())
