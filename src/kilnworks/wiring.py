@@ -20,6 +20,7 @@ from kilnworks.adapters.media.vision_openai import OpenAIVision
 from kilnworks.adapters.pg_datasets import PgDatasetStore
 from kilnworks.adapters.pgvector_store import PgVectorStore
 from kilnworks.adapters.strategies.chunked import ChunkStrategy
+from kilnworks.adapters.strategies.contextual import ContextualStrategy
 from kilnworks.adapters.strategies.fake import FakeBlankStrategy, FakeEchoStrategy
 from kilnworks.adapters.strategies.hybrid import HybridStrategy
 from kilnworks.core.chunking import HeadingAwareChunker
@@ -336,7 +337,8 @@ def build_services_prepared(settings: Settings, conn) -> Services:
     )
     vector = ChunkStrategy(**chunk_args)
     hybrid = HybridStrategy(**chunk_args)
-    registered: list[RagStrategy] = [vector, hybrid]
+    contextual = ContextualStrategy(**chunk_args)
+    registered: list[RagStrategy] = [vector, hybrid, contextual]
     if settings.fake_providers:
         registered += [FakeEchoStrategy(datasets), FakeBlankStrategy()]
     strategies = StrategyRegistry(registered)

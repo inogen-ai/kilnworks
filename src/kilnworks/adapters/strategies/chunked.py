@@ -129,6 +129,8 @@ class ChunkStrategy:
                 )
                 chunk_count += len(chunks)
         except Exception as exc:
+            if isinstance(exc, StrategyIndexError):
+                usage.extend(exc.usage)
             if not usage and embedded_tokens == 0:
                 raise
             # Tokens already spent must still reach the ledger.
