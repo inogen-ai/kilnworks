@@ -1,11 +1,15 @@
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import NoReturn
 
 import psycopg
 import typer
 
+from kilnworks.adapters.pg_datasets import PgDatasetStore
 from kilnworks.adapters.sources.localfolder import LocalFolderSource
-from kilnworks.core.errors import ProviderError
+from kilnworks.core.errors import ProviderError, UnknownDataset
+from kilnworks.core.strategies import DEFAULT_DATASET, Dataset
 from kilnworks.db.connection import connect, init_db
 from kilnworks.evals.dataset import load_cases
 from kilnworks.evals.runner import EvalRunner
@@ -16,9 +20,14 @@ from kilnworks.wiring import (
     build_services,
     embedding_dimensions_message,
     embedding_dimensions_out_of_range,
+    prepare_database,
 )
 
 app = typer.Typer(help="Kilnworks: production-grade RAG knowledge assistant.")
+dataset_app = typer.Typer(help="Create and inspect datasets.")
+app.add_typer(dataset_app, name="dataset")
+
+DATASET_OPTION = typer.Option(DEFAULT_DATASET, "--dataset", help="Dataset name")
 
 
 def _die(message: str) -> NoReturn:
@@ -31,6 +40,10 @@ def _db_help(exc: Exception) -> str:
         f"Could not connect to the database: {exc}\n"
         "Is it running? Try: docker compose up -d db"
     )
+
+
+def _unknown_dataset(name: str) -> NoReturn:
+    _die(f"unknown dataset {name!r}; create it with: kilnworks dataset create {name}")
 
 
 def _services_or_exit() -> Services:
@@ -94,13 +107,21 @@ def create_user_command(
 
 
 @app.command()
-def ingest(path: Path = typer.Argument(..., exists=True, file_okay=False, readable=True)) -> None:
+def ingest(
+    path: Path = typer.Argument(..., exists=True, file_okay=False, readable=True),
+    dataset: str = DATASET_OPTION,
+) -> None:
     """Ingest all supported files under PATH — text/Markdown/PDF/DOCX/HTML/CSV/TSV/XLSX
     plus images and audio/video if a vision/transcription provider is configured (see
     README's "Multimodal ingestion" section)."""
     services = _services_or_exit()
     # provider errors surface per-document in report.failed; systemic outage -> exit 1 below
-    report = services.ingestion.ingest(LocalFolderSource(path, media=services.media))
+    try:
+        report = services.ingestion.ingest(
+            LocalFolderSource(path, media=services.media), dataset=dataset
+        )
+    except UnknownDataset:
+        _unknown_dataset(dataset)
     typer.echo(f"Ingested {report.succeeded} document(s); {len(report.failed)} failed.")
     for uri, error in report.failed:
         typer.echo(f"  FAILED {uri}: {error}", err=True)
@@ -109,11 +130,13 @@ def ingest(path: Path = typer.Argument(..., exists=True, file_okay=False, readab
 
 
 @app.command()
-def ask(question: str) -> None:
+def ask(question: str, dataset: str = DATASET_OPTION) -> None:
     """Ask a question of the knowledge base."""
     services = _services_or_exit()
     try:
-        answer = services.query.ask(question)
+        answer = services.query.ask(question, dataset=dataset)
+    except UnknownDataset:
+        _unknown_dataset(dataset)
     except ProviderError as exc:
         typer.echo(str(exc), err=True)
         raise typer.Exit(code=1) from exc
@@ -126,24 +149,30 @@ def ask(question: str) -> None:
 
 @app.command("eval")
 def eval_command(
-    dataset: Path = typer.Argument(..., exists=True, dir_okay=False),
+    file: Path = typer.Argument(..., exists=True, dir_okay=False),
     limit: int = typer.Option(8, "--limit"),
     min_hit_rate: float = typer.Option(0.0, "--min-hit-rate"),
     min_citation_rate: float = typer.Option(0.0, "--min-citation-rate"),
     min_faithfulness: float = typer.Option(0.0, "--min-faithfulness"),
     principal: list[str] = typer.Option(None, "--principal", help="Repeatable ACL principal"),
+    dataset: str = DATASET_OPTION,
 ) -> None:
-    """Run a JSONL eval dataset and report retrieval hit rate, citation rate, faithfulness."""
+    """Run a JSONL eval FILE against a dataset and report retrieval hit rate, citation
+    rate, faithfulness."""
     services = _services_or_exit()
     principals = principal or ["public"]
     try:
+        services.datasets.get(dataset)
+    except UnknownDataset:
+        _unknown_dataset(dataset)
+    try:
         judge = build_judge(Settings())
-        cases = load_cases(dataset)
+        cases = load_cases(file)
     except ValueError as exc:
         _die(str(exc))
 
     try:
-        summary = EvalRunner(services.query, judge).run(cases, principals, limit)
+        summary = EvalRunner(services.query, judge).run(cases, principals, limit, dataset)
     except ProviderError as exc:
         typer.echo(str(exc), err=True)
         raise typer.Exit(code=1) from exc
@@ -176,6 +205,64 @@ def eval_command(
         )
     if failures:
         _die("\n".join(failures))
+
+
+@contextmanager
+def _dataset_store_or_exit() -> Iterator[PgDatasetStore]:
+    """Dataset commands only touch the database, so they need no provider settings."""
+    try:
+        conn = connect(Settings().database_url)
+    except ValueError as exc:
+        _die(str(exc))
+    except psycopg.OperationalError as exc:
+        _die(_db_help(exc))
+    try:
+        try:
+            prepare_database(conn)
+        except ValueError as exc:
+            _die(str(exc))
+        yield PgDatasetStore(conn)
+    finally:
+        conn.close()
+
+
+def _dataset_line(store: PgDatasetStore, dataset: Dataset) -> str:
+    documents = store.count_documents(dataset.id)
+    return f"{dataset.name}  strategy={dataset.active_strategy}  documents={documents}"
+
+
+@dataset_app.command("list")
+def dataset_list() -> None:
+    """List datasets with their active strategy and document count."""
+    with _dataset_store_or_exit() as store:
+        for dataset in store.list():
+            typer.echo(_dataset_line(store, dataset))
+
+
+@dataset_app.command("create")
+def dataset_create(name: str) -> None:
+    """Create an empty dataset NAME (served by the vector strategy)."""
+    with _dataset_store_or_exit() as store:
+        try:
+            dataset = store.create(name)
+        except ValueError as exc:
+            _die(str(exc))
+        typer.echo(f"Created dataset {dataset.name} (strategy={dataset.active_strategy})")
+
+
+@dataset_app.command("show")
+def dataset_show(name: str) -> None:
+    """Show one dataset: active strategy, document count, maintained strategies."""
+    with _dataset_store_or_exit() as store:
+        try:
+            dataset = store.get(name)
+        except UnknownDataset:
+            _unknown_dataset(name)
+        typer.echo(_dataset_line(store, dataset))
+        typer.echo(f"maintained: {', '.join(dataset.maintained_strategies)}")
+        missing = store.missing_content(dataset.id)
+        if missing > 0:
+            typer.echo(f"needs re-ingest: {missing}")
 
 
 @app.command()

@@ -14,6 +14,7 @@ from pgvector.psycopg import register_vector
 from psycopg_pool import ConnectionPool
 
 from kilnworks.adapters.jobqueue import PgJobQueue
+from kilnworks.adapters.pg_datasets import PgDatasetStore
 from kilnworks.adapters.pgvector_store import PgVectorStore
 from kilnworks.adapters.sources.parsers import SUPPORTED_SUFFIXES
 from kilnworks.api.deps import current_claims, get_conn, get_services, get_settings
@@ -28,9 +29,10 @@ from kilnworks.api.schemas import (
 from kilnworks.auth.oidc import OidcClient, OidcError, decode_state, encode_state
 from kilnworks.auth.tokens import TokenClaims, issue_token
 from kilnworks.auth.users import PgUserStore
-from kilnworks.core.errors import ProviderError
+from kilnworks.core.errors import ProviderError, UnknownDataset
 from kilnworks.core.models import Answer
 from kilnworks.core.query import QueryService
+from kilnworks.core.strategies import DEFAULT_DATASET, Dataset
 from kilnworks.db.connection import connect
 from kilnworks.settings import Settings
 from kilnworks.wiring import prepare_database, validate_provider_settings
@@ -46,6 +48,7 @@ def _ask_stream_events(
     user_id: str,
     source_ids: Sequence[UUID] | None = None,
     connectors: Sequence[str] | None = None,
+    dataset: str = DEFAULT_DATASET,
 ) -> Iterator[str]:
     events = query_service.ask_stream(
         question,
@@ -54,6 +57,7 @@ def _ask_stream_events(
         user_id=user_id,
         source_ids=source_ids,
         connectors=connectors,
+        dataset=dataset,
     )
     try:
         for event in events:
@@ -72,6 +76,32 @@ def _ask_stream_events(
     finally:
         for _ in events:  # drain on disconnect so cost recording still runs
             pass
+
+
+def _dataset_or_404(datasets: PgDatasetStore, name: str) -> Dataset:
+    try:
+        return datasets.get(name)
+    except UnknownDataset as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+def _stored_file_path(data_dir: str, source_uri: str) -> Path | None:
+    """The local file behind a document's source_uri, if it is one Kilnworks stored
+    itself: a kept original under <data_dir>/originals/ or a legacy upload under
+    <data_dir>/uploads/. Anything else (an ingested folder, a URL) is never ours to delete."""
+    root = Path(data_dir).resolve()
+    # source_uri for uploads is a file:// URI (Path.as_uri()); resolve it back to a
+    # filesystem path before checking containment, so we never unlink outside our dirs.
+    parsed = urlparse(source_uri)
+    path_str = unquote(parsed.path) if parsed.scheme == "file" else source_uri
+    try:
+        file_path = Path(path_str).resolve()
+    except (OSError, ValueError):
+        return None
+    for owned in (root / "originals", root / "uploads"):
+        if file_path.is_relative_to(owned):
+            return file_path
+    return None
 
 
 def create_app(settings: Settings) -> FastAPI:
@@ -201,20 +231,28 @@ def create_app(settings: Settings) -> FastAPI:
 
     @app.get("/documents", response_model=list[DocumentInfo])
     def documents(
+        dataset: str | None = None,
         claims: TokenClaims = Depends(current_claims),
         conn=Depends(get_conn),
     ) -> list[DocumentInfo]:
+        params: dict[str, object] = {"principals": list(claims.principals)}
+        dataset_filter = ""
+        if dataset is not None:
+            params["dataset_id"] = _dataset_or_404(PgDatasetStore(conn), dataset).id
+            dataset_filter = " AND d.dataset_id = %(dataset_id)s"
         rows = conn.execute(
-            "SELECT id, source_uri, title, status, error, metadata, created_at FROM documents"
-            " WHERE acl_tags && %s::text[] ORDER BY created_at",
-            (list(claims.principals),),
+            "SELECT d.id, d.source_uri, d.title, ds.name, d.status, d.error, d.metadata,"
+            " d.created_at FROM documents d JOIN datasets ds ON ds.id = d.dataset_id"
+            " WHERE d.acl_tags && %(principals)s::text[]" + dataset_filter
+            + " ORDER BY d.created_at",
+            params,
         ).fetchall()
         return [
             DocumentInfo(
-                id=str(row[0]), source_uri=row[1], title=row[2],
-                status=row[3], error=row[4],
-                metadata=row[5] or {},
-                created_at=row[6].isoformat() if row[6] is not None else None,
+                id=str(row[0]), source_uri=row[1], title=row[2], dataset=row[3],
+                status=row[4], error=row[5],
+                metadata=row[6] or {},
+                created_at=row[7].isoformat() if row[7] is not None else None,
             )
             for row in rows
         ]
@@ -233,6 +271,7 @@ def create_app(settings: Settings) -> FastAPI:
     def upload_document(
         file: UploadFile,
         acl_tags: Annotated[list[str] | None, Form()] = None,
+        dataset: Annotated[str, Form()] = DEFAULT_DATASET,
         claims: TokenClaims = Depends(current_claims),
         settings: Settings = Depends(get_settings),
         conn=Depends(get_conn),
@@ -245,17 +284,20 @@ def create_app(settings: Settings) -> FastAPI:
         suffix = Path(file.filename or "").suffix.lower()
         if suffix not in SUPPORTED_SUFFIXES:
             raise HTTPException(status_code=415, detail=f"unsupported file type: {suffix}")
+        target = _dataset_or_404(PgDatasetStore(conn), dataset)
         content = file.file.read(settings.max_upload_bytes + 1)
         if len(content) > settings.max_upload_bytes:
             raise HTTPException(status_code=413, detail="file exceeds max upload size")
-        uploads_dir = Path(settings.data_dir).resolve() / "uploads"
-        uploads_dir.mkdir(parents=True, exist_ok=True)
-        dest = uploads_dir / f"{uuid4().hex}{suffix}"
+        # target.name passed DATASET_NAME_RE on creation, so it is a safe path segment.
+        originals_dir = Path(settings.data_dir).resolve() / "originals" / target.name
+        originals_dir.mkdir(parents=True, exist_ok=True)
+        dest = originals_dir / f"{uuid4().hex}{suffix}"
         dest.write_bytes(content)
         payload = {
             "path": str(dest),
             "acl_tags": tags,
             "title": Path(file.filename).stem,
+            "dataset": target.name,
         }
         job_id = PgJobQueue(conn).enqueue(
             "ingest_upload", payload, created_by=str(claims.user_id)
@@ -282,17 +324,12 @@ def create_app(settings: Settings) -> FastAPI:
             store.delete_document_chunks(document_id)
             store.delete_document(document_id, claims.principals)
 
-        # source_uri for uploads is a file:// URI (Path.as_uri()); resolve it back to a
-        # filesystem path before checking containment, so we never unlink outside uploads/.
-        uploads_dir = Path(settings.data_dir).resolve() / "uploads"
-        parsed = urlparse(source_uri)
-        path_str = unquote(parsed.path) if parsed.scheme == "file" else source_uri
-        try:
-            file_path = Path(path_str).resolve()
-            if file_path.is_relative_to(uploads_dir):
+        file_path = _stored_file_path(settings.data_dir, source_uri)
+        if file_path is not None:
+            try:
                 file_path.unlink(missing_ok=True)
-        except (OSError, ValueError):
-            pass
+            except OSError:
+                pass
 
     @app.get("/jobs/{job_id}", response_model=JobInfo)
     def job_status(
@@ -325,7 +362,10 @@ def create_app(settings: Settings) -> FastAPI:
                 user_id=str(claims.user_id),
                 source_ids=body.source_ids,
                 connectors=body.connectors,
+                dataset=body.dataset,
             )
+        except UnknownDataset as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
         except ProviderError as exc:
             raise HTTPException(status_code=502, detail=str(exc)) from exc
 
@@ -335,6 +375,9 @@ def create_app(settings: Settings) -> FastAPI:
         claims: TokenClaims = Depends(current_claims),
         services=Depends(get_services),
     ) -> StreamingResponse:
+        # ask_stream is a generator, so an unknown dataset would only surface mid-stream;
+        # check it up front to answer a plain 404 instead.
+        _dataset_or_404(services.datasets, body.dataset)
         generator = _ask_stream_events(
             services.query,
             body.question,
@@ -343,6 +386,7 @@ def create_app(settings: Settings) -> FastAPI:
             str(claims.user_id),
             body.source_ids,
             body.connectors,
+            body.dataset,
         )
         return StreamingResponse(generator, media_type="text/event-stream")
 

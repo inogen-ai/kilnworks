@@ -5,6 +5,7 @@ import pytest
 from typer.testing import CliRunner
 
 from kilnworks.cli import app
+from kilnworks.db.connection import connect
 
 runner = CliRunner()
 REPO_ROOT = Path(__file__).parents[1]
@@ -18,6 +19,7 @@ def _clean_tables(pg_url):
     conn = connect(pg_url)
     init_db(conn)  # ensure tables exist even if a test dropped nothing
     conn.execute("TRUNCATE documents CASCADE")
+    conn.execute("DELETE FROM datasets WHERE name <> 'default'")
     conn.execute("TRUNCATE cost_events")
     conn.execute("TRUNCATE users")
     conn.close()
@@ -244,3 +246,116 @@ def test_eval_command_fails_when_threshold_not_met(pg_url, tmp_path, monkeypatch
 
     assert result.exit_code == 1
     assert "hit_rate" in result.output
+
+
+def _fake_env(monkeypatch, pg_url, tmp_path):
+    monkeypatch.chdir(tmp_path)  # ensure no developer .env is read
+    monkeypatch.setenv("KILNWORKS_DATABASE_URL", pg_url)
+    monkeypatch.setenv("KILNWORKS_FAKE_PROVIDERS", "true")
+    assert runner.invoke(app, ["init-db"]).exit_code == 0
+
+
+def test_dataset_create_list_show(pg_url, tmp_path, monkeypatch):
+    _fake_env(monkeypatch, pg_url, tmp_path)
+    corpus = tmp_path / "corpus"
+    corpus.mkdir()
+    (corpus / "q3.md").write_text("# Q3\n\nRevenue grew in the third quarter.")
+
+    created = runner.invoke(app, ["dataset", "create", "reports"])
+    assert created.exit_code == 0, created.output
+    assert "reports" in created.output
+    assert runner.invoke(app, ["ingest", str(corpus), "--dataset", "reports"]).exit_code == 0
+
+    listed = runner.invoke(app, ["dataset", "list"])
+    assert listed.exit_code == 0
+    assert listed.output.splitlines() == [
+        "default  strategy=vector  documents=0",
+        "reports  strategy=vector  documents=1",
+    ]
+
+    shown = runner.invoke(app, ["dataset", "show", "reports"])
+    assert shown.exit_code == 0
+    assert "reports  strategy=vector  documents=1" in shown.output
+    assert "needs re-ingest" not in shown.output
+
+    conn = connect(pg_url)
+    conn.execute("UPDATE documents SET content = NULL")
+    conn.close()
+    shown = runner.invoke(app, ["dataset", "show", "reports"])
+    assert "needs re-ingest: 1" in shown.output
+
+    duplicate = runner.invoke(app, ["dataset", "create", "reports"])
+    assert duplicate.exit_code == 1
+    assert "dataset 'reports' already exists" in duplicate.output
+    invalid = runner.invoke(app, ["dataset", "create", "Bad Name"])
+    assert invalid.exit_code == 1
+    assert "invalid dataset name 'Bad Name'" in invalid.output
+    unknown = runner.invoke(app, ["dataset", "show", "nope"])
+    assert unknown.exit_code == 1
+    assert "unknown dataset 'nope'; create it with: kilnworks dataset create nope" in (
+        unknown.output
+    )
+
+
+def test_ingest_into_unknown_dataset_exits_with_hint(pg_url, tmp_path, monkeypatch):
+    _fake_env(monkeypatch, pg_url, tmp_path)
+    (tmp_path / "note.md").write_text("# Note\n\nSome text.")
+    result = runner.invoke(app, ["ingest", str(tmp_path), "--dataset", "nope"])
+    assert (
+        "unknown dataset 'nope'; create it with: kilnworks dataset create nope"
+        in result.output
+        and result.exit_code == 1
+    )
+
+
+def test_ask_unknown_dataset_exits_with_hint(pg_url, tmp_path, monkeypatch):
+    _fake_env(monkeypatch, pg_url, tmp_path)
+    result = runner.invoke(app, ["ask", "anything", "--dataset", "nope"])
+    assert result.exit_code == 1
+    assert "unknown dataset 'nope'; create it with: kilnworks dataset create nope" in (
+        result.output
+    )
+
+
+def test_ask_with_dataset_only_sees_that_dataset(pg_url, tmp_path, monkeypatch):
+    _fake_env(monkeypatch, pg_url, tmp_path)
+    handbook, reports = tmp_path / "handbook", tmp_path / "reports"
+    handbook.mkdir()
+    reports.mkdir()
+    (handbook / "onboarding.md").write_text("# Onboarding\n\nNew hires get a kiln.")
+    (reports / "quarterly.md").write_text("# Quarterly\n\nNew hires grew by ten.")
+    assert runner.invoke(app, ["dataset", "create", "reports"]).exit_code == 0
+    assert runner.invoke(app, ["ingest", str(handbook)]).exit_code == 0
+    assert runner.invoke(app, ["ingest", str(reports), "--dataset", "reports"]).exit_code == 0
+
+    in_reports = runner.invoke(app, ["ask", "What do new hires get?", "--dataset", "reports"])
+    assert in_reports.exit_code == 0
+    assert "quarterly" in in_reports.output
+    assert "onboarding" not in in_reports.output
+
+    in_default = runner.invoke(app, ["ask", "What do new hires get?"])
+    assert in_default.exit_code == 0
+    assert "onboarding" in in_default.output
+    assert "quarterly" not in in_default.output
+
+
+def test_eval_runs_against_the_named_dataset(pg_url, tmp_path, monkeypatch):
+    _fake_env(monkeypatch, pg_url, tmp_path)
+    assert runner.invoke(app, ["dataset", "create", "smoke"]).exit_code == 0
+    smoke_corpus = REPO_ROOT / "evals" / "smoke-corpus"
+    assert runner.invoke(app, ["ingest", str(smoke_corpus), "--dataset", "smoke"]).exit_code == 0
+    smoke_dataset = str(REPO_ROOT / "evals" / "smoke.jsonl")
+    gate = ["--limit", "1", "--min-hit-rate", "1.0"]
+
+    in_smoke = runner.invoke(app, ["eval", smoke_dataset, "--dataset", "smoke", *gate])
+    assert in_smoke.exit_code == 0, in_smoke.output
+    assert "hit_rate 100%" in in_smoke.output
+
+    in_default = runner.invoke(app, ["eval", smoke_dataset, *gate])  # default is empty
+    assert in_default.exit_code == 1
+
+    unknown = runner.invoke(app, ["eval", smoke_dataset, "--dataset", "nope"])
+    assert unknown.exit_code == 1
+    assert "unknown dataset 'nope'; create it with: kilnworks dataset create nope" in (
+        unknown.output
+    )

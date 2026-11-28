@@ -2,6 +2,8 @@ from uuid import UUID
 
 from pydantic import BaseModel, Field
 
+from kilnworks.core.strategies import DEFAULT_DATASET
+
 
 class TokenRequest(BaseModel):
     email: str
@@ -18,6 +20,7 @@ class AskRequest(BaseModel):
     limit: int = Field(8, ge=1, le=50)
     source_ids: list[UUID] | None = None
     connectors: list[str] | None = None
+    dataset: str = DEFAULT_DATASET
 
 
 class ConnectorInfo(BaseModel):
@@ -30,6 +33,7 @@ class DocumentInfo(BaseModel):
     id: str
     source_uri: str
     title: str
+    dataset: str
     status: str
     error: str | None = None
     metadata: dict[str, object] = {}

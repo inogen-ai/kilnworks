@@ -52,6 +52,9 @@ class Settings(BaseSettings):
     system_prompt: str = ""
     no_answer_text: str = ""
     answer_language: str = ""
+    # 0 disables the cap; otherwise a document whose LLM indexing would need more tokens
+    # than this is rejected by strategies that call an LLM at index time.
+    max_index_tokens_per_document: int = 0
 
     @property
     def oidc_enabled(self) -> bool:

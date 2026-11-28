@@ -145,4 +145,6 @@ class DatasetStore(Protocol):
 
     def missing_content(self, dataset_id: UUID) -> int: ...  # ready documents whose content IS NULL
 
+    def count_documents(self, dataset_id: UUID) -> int: ...  # every status
+
     def acl_signatures(self, dataset_id: UUID) -> set[tuple[str, ...]]: ...  # sorted tag tuples

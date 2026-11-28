@@ -1,6 +1,7 @@
 from uuid import uuid4
 
 from kilnworks.adapters.embedders.fake import FakeEmbedder
+from kilnworks.adapters.pg_datasets import PgDatasetStore
 from kilnworks.adapters.pgvector_store import PgVectorStore
 from kilnworks.core.models import Chunk, Document
 from kilnworks.db.connection import connect
@@ -155,3 +156,40 @@ def test_ask_empty_source_ids_returns_no_answer(client, api_settings):
     answer = response.json()
     assert answer["citations"] == []
     assert "couldn't find" in answer["text"]
+
+
+def test_ask_unknown_dataset_is_404(client, api_settings):
+    _register(api_settings)
+    headers = {"Authorization": f"Bearer {_token(client)}"}
+    response = client.post("/ask", json={"question": "q", "dataset": "nope"}, headers=headers)
+    assert response.status_code == 404
+    assert response.json()["detail"] == "unknown dataset 'nope'"
+
+
+def test_ask_stream_unknown_dataset_is_404(client, api_settings):
+    _register(api_settings)
+    headers = {"Authorization": f"Bearer {_token(client)}"}
+    response = client.post(
+        "/ask/stream", json={"question": "q", "dataset": "nope"}, headers=headers
+    )
+    assert response.status_code == 404
+    assert response.json()["detail"] == "unknown dataset 'nope'"
+
+
+def test_ask_without_dataset_uses_default(client, api_settings):
+    _register(api_settings)
+    _seed_doc(api_settings, "public knowledge", ["public"])
+    conn = connect(api_settings.database_url)
+    PgDatasetStore(conn).create("empty")
+    conn.close()
+    headers = {"Authorization": f"Bearer {_token(client)}"}
+
+    default = client.post("/ask", json={"question": "public knowledge"}, headers=headers)
+    assert default.status_code == 200
+    assert [c["title"] for c in default.json()["citations"]] == ["public k"]
+
+    empty = client.post(
+        "/ask", json={"question": "public knowledge", "dataset": "empty"}, headers=headers
+    )
+    assert empty.status_code == 200
+    assert empty.json()["citations"] == []

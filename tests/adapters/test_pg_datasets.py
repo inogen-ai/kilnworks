@@ -72,3 +72,14 @@ def test_set_strategies(conn):
     got = store.get("reports")
     assert got.active_strategy == "hybrid"
     assert got.maintained_strategies == ["vector", "hybrid"]
+
+
+def test_count_documents_counts_every_status_within_the_dataset(conn):
+    store, vectors = PgDatasetStore(conn), PgVectorStore(conn)
+    _ready_doc(vectors, "file:///r.md", "R", "t")
+    vectors.upsert_document(Document(source_uri="file:///p.md", title="P", text="x"))
+    vectors.record_ingest_failure("file:///f.md", "boom")
+    other = store.create("other")
+    _ready_doc(vectors, "file:///o.md", "O", "t", dataset_id=other.id)
+    assert store.count_documents(DEFAULT_DATASET_ID) == 3
+    assert store.count_documents(other.id) == 1

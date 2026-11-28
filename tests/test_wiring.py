@@ -13,6 +13,7 @@ from kilnworks.wiring import (
     build_judge,
     build_media_extractor,
     build_services,
+    build_services_prepared,
     build_services_with_conn,
 )
 
@@ -493,3 +494,33 @@ def test_connectors_config_builds_registry_via_mcp_factory(tmp_path, monkeypatch
     assert connector._query_arg == "q"
     assert connector._extra_args == {"mode": "fast"}
     assert connector._timeout == 12.0
+
+
+def test_fake_providers_register_fake_strategies(pg_url):
+    conn = connect(pg_url)
+    init_db(conn)
+    services = build_services_prepared(
+        Settings(
+            database_url=pg_url,
+            fake_providers=True,
+            openai_api_key="",
+            max_index_tokens_per_document=500,
+        ),
+        conn,
+    )
+    assert services.strategies.names() == ["vector", "fake-echo", "fake-blank"]
+    assert services.datasets.get("default").active_strategy == "vector"
+    assert services.store is not None
+    assert services.ingestion._max_index_tokens == 500
+    conn.close()
+
+
+def test_real_providers_do_not_register_fake_strategies(pg_url):
+    conn = connect(pg_url)
+    init_db(conn)
+    services = build_services_prepared(
+        Settings(database_url=pg_url, fake_providers=False, openai_api_key="sk-test"),
+        conn,
+    )
+    assert services.strategies.names() == ["vector"]
+    conn.close()

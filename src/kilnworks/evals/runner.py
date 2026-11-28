@@ -5,6 +5,7 @@ from pydantic import BaseModel
 
 from kilnworks.core.ports import LLMProvider
 from kilnworks.core.query import QueryService, format_context
+from kilnworks.core.strategies import DEFAULT_DATASET
 from kilnworks.evals.dataset import EvalCase
 
 JUDGE_SYSTEM = "You are a strict fact-checker."
@@ -78,16 +79,19 @@ class EvalRunner:
         cases: Sequence[EvalCase],
         principals: Sequence[str] = ("public",),
         limit: int = 8,
+        dataset: str = DEFAULT_DATASET,
     ) -> EvalSummary:
-        results = [self._run_one(case, principals, limit) for case in cases]
+        results = [self._run_one(case, principals, limit, dataset) for case in cases]
         return EvalSummary(results=results)
 
-    def _run_one(self, case: EvalCase, principals: Sequence[str], limit: int) -> CaseResult:
-        retrieved = self._query.retrieve(case.question, principals, limit)
+    def _run_one(
+        self, case: EvalCase, principals: Sequence[str], limit: int, dataset: str
+    ) -> CaseResult:
+        retrieved = self._query.retrieve(case.question, principals, limit, dataset=dataset)
         expected = set(case.expected_sources)
         hit = bool({r.title for r in retrieved} & expected)
 
-        answer = self._query.ask(case.question, principals, limit)
+        answer = self._query.ask(case.question, principals, limit, dataset=dataset)
         cited = bool({c.title for c in answer.citations} & expected)
 
         faithful = False

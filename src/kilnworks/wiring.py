@@ -20,6 +20,7 @@ from kilnworks.adapters.media.vision_openai import OpenAIVision
 from kilnworks.adapters.pg_datasets import PgDatasetStore
 from kilnworks.adapters.pgvector_store import PgVectorStore
 from kilnworks.adapters.strategies.chunked import ChunkStrategy
+from kilnworks.adapters.strategies.fake import FakeBlankStrategy, FakeEchoStrategy
 from kilnworks.core.chunking import HeadingAwareChunker
 from kilnworks.core.connectors import ConnectorRegistry
 from kilnworks.core.ingestion import IngestionService
@@ -30,7 +31,7 @@ from kilnworks.core.query import (
     QueryService,
     effective_system_prompt,
 )
-from kilnworks.core.strategies import StrategyRegistry
+from kilnworks.core.strategies import RagStrategy, StrategyRegistry
 from kilnworks.costmeter import PgCostLedger
 from kilnworks.db.connection import connect
 from kilnworks.settings import Settings
@@ -44,6 +45,9 @@ class Services:
     query: QueryService
     media: MediaExtractor
     connectors: ConnectorRegistry
+    store: PgVectorStore
+    datasets: PgDatasetStore
+    strategies: StrategyRegistry
 
 
 MAX_EMBEDDING_DIMENSIONS = 2000
@@ -329,10 +333,14 @@ def build_services_prepared(settings: Settings, conn) -> Services:
         no_answer_text=settings.no_answer_text or NO_ANSWER_TEXT,
         chat_model=_chat_model_name(settings),
     )
-    strategies = StrategyRegistry([vector])
+    registered: list[RagStrategy] = [vector]
+    if settings.fake_providers:
+        registered += [FakeEchoStrategy(datasets), FakeBlankStrategy()]
+    strategies = StrategyRegistry(registered)
     return Services(
         ingestion=IngestionService(
-            store=store, datasets=datasets, strategies=strategies, cost=cost
+            store=store, datasets=datasets, strategies=strategies, cost=cost,
+            max_index_tokens_per_document=settings.max_index_tokens_per_document,
         ),
         query=QueryService(
             datasets, strategies, llm, cost=cost,
@@ -346,4 +354,7 @@ def build_services_prepared(settings: Settings, conn) -> Services:
         ),
         media=media,
         connectors=registry,
+        store=store,
+        datasets=datasets,
+        strategies=strategies,
     )

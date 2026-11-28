@@ -79,6 +79,11 @@ class PgDatasetStore:
             (dataset_id,),
         ).fetchone()[0]
 
+    def count_documents(self, dataset_id: UUID) -> int:
+        return self._conn.execute(
+            "SELECT count(*) FROM documents WHERE dataset_id = %s", (dataset_id,)
+        ).fetchone()[0]
+
     def acl_signatures(self, dataset_id: UUID) -> set[tuple[str, ...]]:
         rows = self._conn.execute(
             f"""SELECT DISTINCT ARRAY(SELECT DISTINCT t FROM unnest(acl_tags) t ORDER BY t)

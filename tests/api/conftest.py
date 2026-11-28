@@ -24,6 +24,7 @@ def client(api_settings):
     with TestClient(create_app(api_settings)) as client:
         yield client
     conn.execute("TRUNCATE documents CASCADE")
+    conn.execute("DELETE FROM datasets WHERE name <> 'default'")
     conn.execute("TRUNCATE cost_events")
     conn.execute("TRUNCATE users")
     conn.execute("TRUNCATE jobs")

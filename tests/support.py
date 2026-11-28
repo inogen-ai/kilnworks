@@ -62,6 +62,9 @@ class InMemoryDatasets:
     def missing_content(self, dataset_id: UUID) -> int:
         return self.missing.get(dataset_id, 0)
 
+    def count_documents(self, dataset_id: UUID) -> int:
+        return len(self._items.get(dataset_id, [])) + self.missing.get(dataset_id, 0)
+
     def acl_signatures(self, dataset_id: UUID) -> set[tuple[str, ...]]:
         return {tuple(sorted(item.acl_tags)) for item in self._items.get(dataset_id, [])}
 
