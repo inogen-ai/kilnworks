@@ -129,6 +129,9 @@ numbers — run `kilnworks init-db` (idempotently adds the column in place) and 
 
     uv run kilnworks ask "What temperature does stoneware fire at?"
 
+`ingest`, `ask` and `eval` all take `--dataset NAME` (default `default`) to work on a
+named dataset; see [Datasets and strategy comparison](#datasets-and-strategy-comparison).
+
 ## Multimodal ingestion
 
 Text, Markdown, PDF, DOCX, HTML, and tables (CSV/TSV/XLSX) all parse offline — no API
@@ -366,6 +369,29 @@ Environment variables (all prefixed `KILNWORKS_`):
 | `KILNWORKS_SYSTEM_PROMPT`          | *(unset, built-in default)*              | Override the RAG system prompt           |
 | `KILNWORKS_NO_ANSWER_TEXT`         | *(unset, built-in default)*              | Override the "nothing found" fallback answer |
 | `KILNWORKS_ANSWER_LANGUAGE`        | *(unset, follows the question's language)* | Force every answer into a specific language |
+| `KILNWORKS_MAX_INDEX_TOKENS_PER_DOCUMENT` | `0` (no limit)                      | Reject a document whose indexing would need more LLM tokens than this, for strategies that call an LLM at index time (`contextual`) |
+| `KILNWORKS_JUDGE_PROVIDER`         | *(unset, the chat model judges)*         | Separate judge for `compare`: `openai`, `anthropic`, `ollama`; set together with `KILNWORKS_JUDGE_MODEL` |
+| `KILNWORKS_JUDGE_MODEL`            | *(unset)*                                | Model the judge provider uses              |
+| `KILNWORKS_MODEL_PRICES`           | *(unset, built-in prices)*               | JSON `{"model": [usd_per_million_input, usd_per_million_output]}` overriding the built-in price snapshot |
+
+## Datasets and strategy comparison
+
+Documents live in datasets, and each dataset answers questions with one retrieval
+strategy: `vector` (the default, and what existing installs use), `hybrid` (keyword plus
+vector search with reranking) or `contextual` (each chunk is embedded with an
+LLM-written note about its document). `kilnworks compare` runs your questions against
+every strategy on a dataset and tells you which to use, with cost and speed.
+
+    uv run kilnworks dataset create notes
+    uv run kilnworks ingest ./my-notes --dataset notes
+    uv run kilnworks evalset generate --dataset notes -o notes-questions.jsonl
+    uv run kilnworks compare --dataset notes --questions notes-questions.jsonl --apply
+
+Review the generated questions before comparing; the result is only as good as they are.
+`--apply` switches the dataset to the winner; `kilnworks dataset use notes hybrid` switches
+it by hand. Comparisons need a real chat and embedding provider to mean anything. See
+[docs/comparing-strategies.md](docs/comparing-strategies.md) for reading the report, how the
+winner is chosen, costs, the judge model, and the synthetic datasets.
 
 ## Development
 
