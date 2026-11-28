@@ -37,6 +37,7 @@
     </span>
     <span class="navlinks">
       <a href="#features">Features</a>
+      <a href="#compare">Compare</a>
       <a href="#quickstart">Quickstart</a>
       <a href="https://github.com/inogen-ai/kilnworks#readme" target="_blank" rel="noopener">Docs</a>
       <a class="ghbtn" href="https://github.com/inogen-ai/kilnworks" target="_blank" rel="noopener">
@@ -136,6 +137,32 @@
         <h3>Per-user cost ledger</h3>
         <p>Every chat, embedding, and extraction call is metered per user — chargeback and budget visibility built in, not bolted on.</p>
       </div>
+    </div>
+  </div>
+</section>
+
+<!-- ===================== STRATEGY COMPARISON ===================== -->
+<section class="band" id="compare">
+  <div class="wrap grid">
+    <div>
+      <h2>Don't guess your retrieval strategy. <i>Measure it.</i></h2>
+      <p>No single RAG approach is best for every kind of data. Group documents into datasets, and <code>kilnworks compare</code> runs each strategy over the same questions, grades the answers with a judge model, prices every token, and names a winner &mdash; or tells you plainly when the difference is inside the margin of error.</p>
+      <p>Three strategies ship today: plain vector search, hybrid keyword&nbsp;+&nbsp;vector with reranking, and contextual chunks. <code>--apply</code> switches the dataset to the winner, so <code>/ask</code> and the chat UI use it from then on. Graph, table and pixel-based strategies are planned.</p>
+      <p style="color:var(--ink-faint);font-size:14px">No question set yet? <code>kilnworks evalset generate</code> drafts one from your own documents for you to review.</p>
+    </div>
+    <div class="code" style="min-width:0">
+      <div class="bar" aria-hidden="true"><span></span><span></span><span></span></div>
+<pre><span class="c"># illustrative output</span>
+<span class="p">$</span> kilnworks <span class="k">compare</span> --dataset handbook \
+    --questions evalset-handbook.jsonl --apply
+
+strategy      correct       $/question  median s
+vector        60% (45–74)   $0.0009     1.10
+hybrid        88% (74–95)   $0.0014     1.62
+<span class="k">* contextual</span>  85% (71–93)   $0.0011     1.15
+
+No clear quality winner among hybrid, contextual;
+picked contextual: cheapest (applied)</pre>
     </div>
   </div>
 </section>
