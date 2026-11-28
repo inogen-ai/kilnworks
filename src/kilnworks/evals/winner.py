@@ -89,5 +89,6 @@ def choose_winner(
     priced = [c for c in tied if c.cost_per_question is not None]
     unpriced = len(priced) < len(tied)
     if len({c.cost_per_question for c in priced}) > 1 or (priced and unpriced):
-        return decide(min(priced, key=lambda c: c.cost_per_question).name, "cost")
+        cheapest = min(priced, key=lambda c: (c.cost_per_question, c.median_seconds))
+        return decide(cheapest.name, "cost")
     return decide(min(tied, key=lambda c: c.median_seconds).name, "speed")

@@ -1,3 +1,4 @@
+import os
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -432,6 +433,17 @@ def _record_usage(services: Services, usage: list[TokenUsage]) -> None:
             services.cost.record_cost(u.kind, u.model, u.input_tokens, u.output_tokens, "eval")
 
 
+def _unwritable_reason(path: Path) -> str | None:
+    parent = path.parent
+    if not parent.exists():
+        return f"directory {parent} does not exist"
+    if not parent.is_dir():
+        return f"{parent} is not a directory"
+    if not os.access(parent, os.W_OK):
+        return f"directory {parent} is not writable"
+    return None
+
+
 @evalset_app.command("generate")
 def evalset_generate(
     dataset: str = DATASET_OPTION,
@@ -448,6 +460,9 @@ def evalset_generate(
     path = output or Path(f"evalset-{dataset}.jsonl")
     if path.exists() and not force:
         _die(f"{path} already exists; use --force to overwrite")
+    unwritable = _unwritable_reason(path)  # before any model call is paid for
+    if unwritable:
+        _die(f"cannot write {path}: {unwritable}")
     services = _services_or_exit()
     try:
         ds = services.datasets.get(dataset)
@@ -461,7 +476,10 @@ def evalset_generate(
     except (ValueError, DatasetNotReady, ProviderError) as exc:
         _die(str(exc))
     _record_usage(services, usage)
-    dump_cases(cases, path)
+    try:
+        dump_cases(cases, path)
+    except OSError as exc:
+        _die(f"cannot write {path}: {exc.strerror or exc}")
     typer.echo(
         f"Wrote {len(cases)} question(s) to {path}. "
         "Review and edit them before running compare."

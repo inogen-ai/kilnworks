@@ -820,3 +820,47 @@ def test_compare_estimate_says_it_excludes_judging(pg_url, tmp_path, monkeypatch
     )
     assert result.exit_code == 0, result.output
     assert "Estimated cost: $0.00 (excluding judging)" in result.output
+
+
+@pytest.mark.parametrize("kind", ["missing", "file"])
+def test_evalset_generate_checks_the_output_location_before_any_model_call(
+    pg_url, tmp_path, monkeypatch, kind
+):
+    _compare_env(monkeypatch, pg_url, tmp_path)
+    _clear_costs(pg_url)
+    parent = tmp_path / "nowhere"
+    if kind == "file":
+        parent.write_text("not a directory")
+    out = parent / "gen.jsonl"
+    result = runner.invoke(app, ["evalset", "generate", "-n", "2", "-o", str(out)])
+    assert result.exit_code == 1
+    reason = (
+        f"directory {parent} does not exist" if kind == "missing"
+        else f"{parent} is not a directory"
+    )
+    assert result.output.strip() == f"cannot write {out}: {reason}"
+    assert _eval_costs(pg_url) == []
+
+
+def test_evalset_generate_write_failure_exits_1_and_keeps_the_usage(
+    pg_url, tmp_path, monkeypatch
+):
+    _compare_env(monkeypatch, pg_url, tmp_path)
+    _clear_costs(pg_url)
+    original = cli_module._services_or_exit
+
+    def with_scripted_llm():
+        services = original()
+        services.llm = FakeLLM('{"question": "Same question?", "expected_answer": "An answer."}')
+        return services
+
+    def failing_dump(cases, path):
+        raise PermissionError(13, "Permission denied", str(path))
+
+    monkeypatch.setattr(cli_module, "_services_or_exit", with_scripted_llm)
+    monkeypatch.setattr(cli_module, "dump_cases", failing_dump)
+    out = tmp_path / "gen.jsonl"
+    result = runner.invoke(app, ["evalset", "generate", "-n", "2", "-o", str(out)])
+    assert result.exit_code == 1
+    assert result.output.strip() == f"cannot write {out}: Permission denied"
+    assert len(_eval_costs(pg_url)) == 2

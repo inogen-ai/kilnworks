@@ -86,11 +86,22 @@ def test_parse_rerank_handles_noise_duplicates_and_range():
 def test_keyword_only_match_is_retrieved(conn):
     llm = ScriptedLLM(rerank_reply="no idea")
     store, strategy = _strategy(conn, llm)
-    items = [_item(store, f"d{i}", f"Distractor number {i} about clay bodies.") for i in range(12)]
+    limit = 5
+    pool = 20  # HybridStrategy's candidate pool for limit=5: max(20, 4 * limit)
+    items = [
+        _item(store, f"d{i}", f"Distractor number {i} about clay bodies.")
+        for i in range(6 * pool)  # enough that 27 of them out-rank the target by vector
+    ]
     target = _item(store, "target", "The controller part KX-4471 limits the ramp rate.")
     strategy.add(DATASET, [*items, target])
-    answer = strategy.answer(DATASET, "what is KX-4471", ["public"], limit=1)
-    assert [e.document_id for e in answer.evidence] == [target.document_id]
+    question = "what is KX-4471"
+    # The vector leg alone does not reach the target, so only the keyword leg can find it.
+    vector = FakeEmbedder().embed([question]).vectors[0]
+    vector_pool = store.search(vector, ["public"], pool, strategy="hybrid")
+    assert len(vector_pool) == pool
+    assert target.document_id not in {hit.document_id for hit in vector_pool}
+    answer = strategy.answer(DATASET, question, ["public"], limit=limit)
+    assert target.document_id in {e.document_id for e in answer.evidence}
 
 
 def test_rerank_reply_reorders_results(conn):

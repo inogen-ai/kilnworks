@@ -1,3 +1,4 @@
+import itertools
 import math
 
 import pytest
@@ -127,3 +128,68 @@ def test_no_candidates():
 def test_mismatched_lengths_raise():
     with pytest.raises(ValueError):
         choose_winner([_c("a", 10), _c("b", correct=[True] * 5)])
+
+
+def test_cost_tie_break_between_equally_cheap_goes_to_the_faster():
+    d = choose_winner(
+        [
+            _c("a", correct=LEADER, cost=0.01, seconds=3.0),
+            _c("b", correct=OTHER, cost=0.01, seconds=1.0),
+            _c("c", correct=OTHER, cost=0.02, seconds=0.5),
+        ]
+    )
+    assert (d.winner, d.clear, d.reason) == ("b", False, "cost")
+
+
+def test_unpriced_candidate_is_not_excluded_by_the_budget():
+    d = choose_winner([_c("a", 20, cost=0.01), _c("b", 40, cost=None)], max_cost_per_question=0)
+    assert "b" not in d.excluded
+    assert (d.winner, d.reason) == ("b", "quality")
+    assert d.excluded == {"a": "over budget: $0.0100 per question"}
+
+
+def test_baseline_over_budget_cannot_win_a_tie():
+    d = choose_winner(
+        [_c("vector", correct=LEADER, cost=1.0), _c("hybrid", correct=OTHER, cost=0.1)],
+        max_cost_per_question=0.5,
+    )
+    assert "vector" in d.excluded
+    assert d.winner == "hybrid"
+
+
+def test_baseline_not_in_the_tie_falls_to_cost():
+    d = choose_winner(
+        [
+            _c("vector", 10, cost=0.001),
+            _c("a", correct=LEADER, cost=0.03),
+            _c("b", correct=OTHER, cost=0.02),
+        ]
+    )
+    assert "vector" not in d.tied
+    assert (d.winner, d.reason) == ("b", "cost")
+
+
+def test_tie_goes_to_a_custom_baseline():
+    d = choose_winner(
+        [_c("vector", correct=LEADER, cost=0.001), _c("hybrid", correct=OTHER, cost=0.01)],
+        baseline="hybrid",
+    )
+    assert (d.winner, d.reason) == ("hybrid", "baseline")
+
+
+@pytest.mark.parametrize(
+    "candidates",
+    [
+        [_c("a", 10), _c("b", 25), _c("c", 40), _c("d", 5)],
+        [
+            _c("a", correct=LEADER, cost=0.03),
+            _c("b", correct=OTHER, cost=0.02, seconds=2.0),
+            _c("c", correct=OTHER, cost=0.02, seconds=1.0),
+            _c("d", 5, cost=0.001),
+        ],
+    ],
+    ids=["clear-winner", "cost-tie-break"],
+)
+def test_input_order_does_not_change_the_winner(candidates):
+    winners = {choose_winner(list(order)).winner for order in itertools.permutations(candidates)}
+    assert len(winners) == 1

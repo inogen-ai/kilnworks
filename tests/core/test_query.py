@@ -657,3 +657,47 @@ def test_usage_from_strategy_is_recorded_as_query_cost():
         ("embedding", "emb-1", 5, 0, "query", "u-9"),
         ("chat", "chat-1", 40, 7, "query", "u-9"),
     ]
+
+
+def _blind_retriever_service(*items):
+    """The `default` dataset served by a retriever that cannot enforce ACLs."""
+    datasets = InMemoryDatasets()
+    datasets.set_strategies(datasets.get("default").id, "blind", ["blind"])
+    for item in items:
+        datasets.add_item("default", item)
+    blind = StubRetriever([_hit("kilns fire hot")], name="blind", enforces_acl=False)
+    llm = FakeLLM(reply="Hot [1].")
+    return QueryService(datasets, StrategyRegistry([blind]), llm), blind, llm
+
+
+@pytest.mark.parametrize(
+    ("items", "principals"),
+    [
+        ([_item("kilns fire hot", ["eng"])], ["hr"]),
+        (
+            [
+                _item("kilns fire hot", ["eng"], title="a"),
+                _item("payroll runs monthly", ["eng", "hr"], title="b"),
+            ],
+            ["eng", "hr"],
+        ),
+    ],
+    ids=["caller-lacks-the-tag", "mixed-tag-dataset"],
+)
+def test_non_enforcing_retriever_is_never_called_when_not_permitted(items, principals):
+    service, blind, llm = _blind_retriever_service(*items)
+    answer = service.ask("how hot", principals=principals)
+    assert answer.text == NO_ANSWER_TEXT and answer.citations == []
+    events = list(service.ask_stream("how hot", principals=principals))
+    assert [e.text for e in events] == [NO_ANSWER_TEXT]
+    assert service.retrieve("how hot", principals=principals) == []
+    assert blind.calls == [] and llm.calls == []
+
+
+def test_non_enforcing_retriever_serves_a_caller_with_the_tag():
+    service, blind, _ = _blind_retriever_service(_item("kilns fire hot", ["eng"]))
+    assert service.ask("how hot", principals=["eng"]).text == "Hot [1]."
+    assert [c.text for c in service.retrieve("how hot", principals=["eng"])] == [
+        "kilns fire hot"
+    ]
+    assert len(blind.calls) == 2
