@@ -1,13 +1,23 @@
 from collections.abc import Sequence
 from uuid import UUID, uuid4
 
+from kilnworks.adapters.llm.fake import FakeLLM
 from kilnworks.core.errors import UnknownDataset
+from kilnworks.core.models import RetrievedChunk
+from kilnworks.core.query import QueryService, evidence_from
 from kilnworks.core.strategies import (
     DATASET_NAME_RE,
     DEFAULT_DATASET,
     DEFAULT_DATASET_ID,
+    Availability,
+    CostEstimate,
     Dataset,
+    IndexReport,
     SourceItem,
+    StrategyAnswer,
+    StrategyRegistry,
+    StrategyTraits,
+    TokenUsage,
 )
 
 
@@ -57,3 +67,68 @@ class InMemoryDatasets:
 
     def add_item(self, dataset_name: str, item: SourceItem) -> None:
         self._items[self.get(dataset_name).id].append(item)
+
+
+class StubRetriever:
+    """A `RagStrategy` with `retrieve`: returns fixed results, records each call's
+    `(principals, limit, source_ids)` in `.calls`."""
+
+    def __init__(
+        self,
+        results: Sequence[RetrievedChunk],
+        name: str = "vector",
+        enforces_acl: bool = True,
+        usage: Sequence[TokenUsage] = (),
+    ):
+        self.name = name
+        self.traits = StrategyTraits(
+            enforces_acl=enforces_acl,
+            supports_source_filter=True,
+            supports_streaming=True,
+            supports_connectors=True,
+        )
+        self._results = list(results)
+        self._usage = list(usage)
+        self.calls: list[tuple] = []
+
+    def availability(self) -> Availability:
+        return Availability(ok=True)
+
+    def estimate(self, items: Sequence[SourceItem], limit: int = 8) -> CostEstimate:
+        return CostEstimate()
+
+    def index(self, dataset: Dataset, items: Sequence[SourceItem]) -> IndexReport:
+        return IndexReport()
+
+    def add(self, dataset: Dataset, items: Sequence[SourceItem]) -> IndexReport:
+        return IndexReport()
+
+    def remove(self, dataset: Dataset, document_ids: Sequence[UUID]) -> None:
+        return None
+
+    def drop(self, dataset: Dataset) -> None:
+        return None
+
+    def retrieve(self, dataset, question, principals, limit=8, source_ids=None):
+        self.calls.append((principals, limit, source_ids))
+        return list(self._results), list(self._usage)
+
+    def answer(self, dataset, question, principals, limit=8, source_ids=None):
+        results, usage = self.retrieve(dataset, question, principals, limit, source_ids)
+        return StrategyAnswer(text="", evidence=evidence_from(results), usage=usage)
+
+
+def make_query_service(
+    results: Sequence[RetrievedChunk] = (),
+    llm=None,
+    datasets: InMemoryDatasets | None = None,
+    **kwargs,
+) -> QueryService:
+    """A QueryService over the `default` dataset whose active `vector` strategy is a
+    `StubRetriever(results)`; reach it with `service._strategies.get("vector")`."""
+    return QueryService(
+        datasets if datasets is not None else InMemoryDatasets(),
+        StrategyRegistry([StubRetriever(results)]),
+        llm if llm is not None else FakeLLM(),
+        **kwargs,
+    )

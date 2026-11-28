@@ -11,8 +11,15 @@ from kilnworks.core.models import (
     Completion,
     RetrievedChunk,
 )
-from kilnworks.core.ports import ConnectorRegistry, CostRecorder, Embedder, LLMProvider, VectorIndex
-from kilnworks.core.strategies import Evidence
+from kilnworks.core.ports import ConnectorRegistry, CostRecorder, DatasetStore, LLMProvider
+from kilnworks.core.strategies import (
+    DEFAULT_DATASET,
+    Dataset,
+    Evidence,
+    RagStrategy,
+    StrategyRegistry,
+    TokenUsage,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -120,10 +127,17 @@ def evidence_from(results: Sequence[RetrievedChunk]) -> list[Evidence]:
 
 
 class QueryService:
+    """Answers questions against a dataset through the dataset's active strategy.
+
+    Strategies that implement `retrieve` (chunk retrievers) keep the full query flow --
+    connector results, the LLM call, citations and streaming happen here. Strategies
+    that only implement `answer` produce the whole answer themselves.
+    """
+
     def __init__(
         self,
-        embedder: Embedder,
-        index: VectorIndex,
+        datasets: DatasetStore,
+        strategies: StrategyRegistry,
         llm: LLMProvider,
         cost: CostRecorder | None = None,
         connector_registry: ConnectorRegistry | None = None,
@@ -134,8 +148,8 @@ class QueryService:
         no_answer_text: str | None = None,
         answer_language: str | None = None,
     ):
-        self._embedder = embedder
-        self._index = index
+        self._datasets = datasets
+        self._strategies = strategies
         self._llm = llm
         self._cost = cost
         self._connector_registry = connector_registry
@@ -145,6 +159,41 @@ class QueryService:
         self._system_prompt = system_prompt or SYSTEM_PROMPT
         self._no_answer_text = no_answer_text or NO_ANSWER_TEXT
         self._answer_language = answer_language or ""
+
+    def _route(self, dataset: str) -> tuple[Dataset, RagStrategy]:
+        resolved = self._datasets.get(dataset)  # UnknownDataset propagates
+        return resolved, self._strategies.get(resolved.active_strategy)
+
+    def _permitted(
+        self, dataset: Dataset, strategy: RagStrategy, principals: Sequence[str]
+    ) -> bool:
+        """A strategy that does not enforce ACLs may only serve a dataset whose items all
+        share one ACL signature, and only to a caller holding one of its tags."""
+        if strategy.traits.enforces_acl:
+            return True
+        signatures = self._datasets.acl_signatures(dataset.id)
+        if len(signatures) != 1:
+            return False
+        (signature,) = signatures
+        return bool(set(principals) & set(signature))
+
+    def _record_usage(self, usage: Sequence[TokenUsage], user_id: str | None) -> None:
+        if not self._cost:
+            return
+        for u in usage:
+            self._cost.record_cost(
+                u.kind, u.model, u.input_tokens, u.output_tokens, "query", user_id=user_id,
+            )
+
+    def _record_chat(self, completion: Completion, user_id: str | None) -> None:
+        if self._cost:
+            self._cost.record_cost(
+                "chat", completion.model, completion.input_tokens,
+                completion.output_tokens, "query", user_id=user_id,
+            )
+
+    def _no_answer(self) -> Answer:
+        return Answer(text=self._no_answer_text, citations=[])
 
     def _federated_results(
         self,
@@ -213,6 +262,49 @@ class QueryService:
         # or how many results each returned -- bounds LLM context size/cost.
         return federated[: self._connector_context_cap]
 
+    def _retrieve_from(
+        self,
+        dataset: Dataset,
+        strategy: RagStrategy,
+        question: str,
+        principals: Sequence[str],
+        limit: int,
+        user_id: str | None,
+        source_ids: Sequence[UUID] | None,
+        connectors: Sequence[str] | None,
+    ) -> list[RetrievedChunk]:
+        results, usage = strategy.retrieve(dataset, question, principals, limit, source_ids)
+        self._record_usage(usage, user_id)
+        if self._connector_registry is not None and connectors:
+            results = list(results) + self._federated_results(question, principals, connectors)
+        return results
+
+    def _answer_from(
+        self,
+        dataset: Dataset,
+        strategy: RagStrategy,
+        question: str,
+        principals: Sequence[str],
+        limit: int,
+        user_id: str | None,
+        source_ids: Sequence[UUID] | None,
+        connectors: Sequence[str] | None,
+    ) -> Answer:
+        """The whole answer from a strategy that has no `retrieve`."""
+        notes: list[str] = []
+        if source_ids and not strategy.traits.supports_source_filter:
+            notes.append(
+                f"source filter ignored: strategy {strategy.name!r} does not support it"
+            )
+            source_ids = None
+        if connectors and not strategy.traits.supports_connectors:
+            notes.append(f"connectors ignored: strategy {strategy.name!r} does not support them")
+        result = strategy.answer(dataset, question, principals, limit, source_ids)
+        self._record_usage(result.usage, user_id)
+        return Answer(
+            text=result.text, citations=result.citations, model=result.model, notes=notes
+        )
+
     def retrieve(
         self,
         question: str,
@@ -221,17 +313,14 @@ class QueryService:
         user_id: str | None = None,
         source_ids: Sequence[UUID] | None = None,
         connectors: Sequence[str] | None = None,
+        dataset: str = DEFAULT_DATASET,
     ) -> list[RetrievedChunk]:
-        batch = self._embedder.embed([question])
-        if self._cost:
-            self._cost.record_cost(
-                "embedding", self._embedder.model_name, batch.total_tokens, 0,
-                "query", user_id=user_id,
-            )
-        results = self._index.search(batch.vectors[0], principals, limit, source_ids=source_ids)
-        if self._connector_registry is not None and connectors:
-            results = list(results) + self._federated_results(question, principals, connectors)
-        return results
+        resolved, strategy = self._route(dataset)
+        if not _is_retriever(strategy) or not self._permitted(resolved, strategy, principals):
+            return []
+        return self._retrieve_from(
+            resolved, strategy, question, principals, limit, user_id, source_ids, connectors
+        )
 
     def ask(
         self,
@@ -241,19 +330,25 @@ class QueryService:
         user_id: str | None = None,
         source_ids: Sequence[UUID] | None = None,
         connectors: Sequence[str] | None = None,
+        dataset: str = DEFAULT_DATASET,
     ) -> Answer:
-        results = self.retrieve(question, principals, limit, user_id, source_ids, connectors)
+        resolved, strategy = self._route(dataset)
+        if not self._permitted(resolved, strategy, principals):
+            return self._no_answer()
+        if not _is_retriever(strategy):
+            return self._answer_from(
+                resolved, strategy, question, principals, limit, user_id, source_ids, connectors
+            )
+        results = self._retrieve_from(
+            resolved, strategy, question, principals, limit, user_id, source_ids, connectors
+        )
         if not results:
-            return Answer(text=self._no_answer_text, citations=[])
+            return self._no_answer()
         completion = self._llm.complete(
             effective_system_prompt(self._system_prompt, self._answer_language),
             build_user_prompt(question, results),
         )
-        if self._cost:
-            self._cost.record_cost(
-                "chat", completion.model, completion.input_tokens,
-                completion.output_tokens, "query", user_id=user_id,
-            )
+        self._record_chat(completion, user_id)
         return Answer(
             text=completion.text,
             citations=parse_citations(completion.text, results),
@@ -268,10 +363,24 @@ class QueryService:
         user_id: str | None = None,
         source_ids: Sequence[UUID] | None = None,
         connectors: Sequence[str] | None = None,
+        dataset: str = DEFAULT_DATASET,
     ) -> Iterator[str | Answer]:
-        results = self.retrieve(question, principals, limit, user_id, source_ids, connectors)
+        resolved, strategy = self._route(dataset)
+        if not self._permitted(resolved, strategy, principals):
+            yield self._no_answer()
+            return
+        if not _is_retriever(strategy):
+            answer = self._answer_from(
+                resolved, strategy, question, principals, limit, user_id, source_ids, connectors
+            )
+            yield answer.text
+            yield answer
+            return
+        results = self._retrieve_from(
+            resolved, strategy, question, principals, limit, user_id, source_ids, connectors
+        )
         if not results:
-            yield Answer(text=self._no_answer_text, citations=[])
+            yield self._no_answer()
             return
         completion: Completion | None = None
         for event in self._llm.stream(
@@ -284,13 +393,14 @@ class QueryService:
                 yield event
         if completion is None:  # a misbehaving provider never sent the terminal event
             raise ProviderError("llm", "stream ended without a terminal completion")
-        if self._cost:
-            self._cost.record_cost(
-                "chat", completion.model, completion.input_tokens,
-                completion.output_tokens, "query", user_id=user_id,
-            )
+        self._record_chat(completion, user_id)
         yield Answer(
             text=completion.text,
             citations=parse_citations(completion.text, results),
             model=completion.model,
         )
+
+
+def _is_retriever(strategy: RagStrategy) -> bool:
+    """Whether the strategy also implements the optional `ChunkRetriever` capability."""
+    return callable(getattr(strategy, "retrieve", None))

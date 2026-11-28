@@ -1,8 +1,6 @@
 import pytest
 
-from kilnworks.adapters.embedders.fake import FakeEmbedder
 from kilnworks.adapters.llm.fake import FakeLLM
-from kilnworks.core.query import QueryService
 from kilnworks.evals.dataset import EvalCase
 from kilnworks.evals.runner import (
     CaseResult,
@@ -11,11 +9,12 @@ from kilnworks.evals.runner import (
     judge_prompt,
     parse_verdict,
 )
-from tests.core.test_query import StubIndex, _hit
+from tests.core.test_query import _hit
+from tests.support import make_query_service
 
 
 def _service(results, reply="Based on the context, yes. [1]"):
-    return QueryService(FakeEmbedder(), StubIndex(results), FakeLLM(reply=reply))
+    return make_query_service(results, FakeLLM(reply=reply))
 
 
 def test_runner_happy_path_all_true():
@@ -77,7 +76,7 @@ def test_runner_passes_principals_and_limit_through():
 
     EvalRunner(service, judge).run([case], principals=("hr", "public"), limit=3)
 
-    assert service._index.searches[0] == (("hr", "public"), 3, None)
+    assert service._strategies.get("vector").calls[0] == (("hr", "public"), 3, None)
 
 
 def test_summary_rates_computed_over_mixed_results():

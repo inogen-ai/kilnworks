@@ -24,7 +24,12 @@ from kilnworks.core.chunking import HeadingAwareChunker
 from kilnworks.core.connectors import ConnectorRegistry
 from kilnworks.core.ingestion import IngestionService
 from kilnworks.core.ports import MediaExtractor, Transcriber, VisionExtractor
-from kilnworks.core.query import QueryService
+from kilnworks.core.query import (
+    NO_ANSWER_TEXT,
+    SYSTEM_PROMPT,
+    QueryService,
+    effective_system_prompt,
+)
 from kilnworks.core.strategies import StrategyRegistry
 from kilnworks.costmeter import PgCostLedger
 from kilnworks.db.connection import connect
@@ -178,6 +183,17 @@ def _build_llm(settings: Settings):
     raise ValueError(f"unknown chat provider: {settings.chat_provider!r}")
 
 
+def _chat_model_name(settings: Settings) -> str:
+    """The configured chat model of the active chat provider."""
+    if settings.fake_providers:
+        return "fake"
+    return {
+        "openai": settings.chat_model,
+        "anthropic": settings.anthropic_model,
+        "ollama": settings.ollama_chat_model,
+    }[settings.chat_provider]
+
+
 def _build_vision(settings: Settings) -> VisionExtractor | None:
     if settings.vision_provider == "none":
         return None
@@ -301,13 +317,25 @@ def build_services_prepared(settings: Settings, conn) -> Services:
     llm = _build_llm(settings)
     media = build_media_extractor(settings)
     registry = build_connector_registry(settings)
-    strategies = StrategyRegistry([ChunkStrategy(store, HeadingAwareChunker(), embedder, llm)])
+    datasets = PgDatasetStore(conn)
+    vector = ChunkStrategy(
+        store,
+        HeadingAwareChunker(),
+        embedder,
+        llm,
+        system_prompt=effective_system_prompt(
+            settings.system_prompt or SYSTEM_PROMPT, settings.answer_language
+        ),
+        no_answer_text=settings.no_answer_text or NO_ANSWER_TEXT,
+        chat_model=_chat_model_name(settings),
+    )
+    strategies = StrategyRegistry([vector])
     return Services(
         ingestion=IngestionService(
-            store=store, datasets=PgDatasetStore(conn), strategies=strategies, cost=cost
+            store=store, datasets=datasets, strategies=strategies, cost=cost
         ),
         query=QueryService(
-            embedder, store, llm, cost=cost,
+            datasets, strategies, llm, cost=cost,
             connector_registry=registry,
             connector_timeout=settings.connector_timeout,
             connector_result_limit=settings.connector_result_limit,
