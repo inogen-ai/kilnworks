@@ -1,0 +1,3 @@
+{"question": "How hot does the alpha test kiln get on Mondays", "expected_answer": "eleven hundred degrees", "expected_sources": ["alpha"]}
+{"question": "How much celadon mixture fits in the beta glaze bucket", "expected_answer": "forty litres", "expected_sources": ["beta"]}
+{"question": "How long does the gamma shelf hold bisqueware before glazing", "expected_answer": "nine days", "expected_sources": ["gamma"]}

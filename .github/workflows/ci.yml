@@ -6,6 +6,14 @@ on:
 jobs:
   test:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # 3.12 is the minimum supported version and what the Docker image runs; annotations
+        # are evaluated eagerly there, which newer interpreters hide.
+        python: ["3.12", "3.14"]
+    env:
+      UV_PYTHON: ${{ matrix.python }}
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v5
@@ -58,3 +66,9 @@ jobs:
       - run: >
           uv run kilnworks eval evals/smoke.jsonl --limit 1
           --min-hit-rate 1.0 --min-citation-rate 1.0 --min-faithfulness 1.0
+      # Applies the fake-echo strategy to the default dataset, so keep this the last step.
+      - name: Strategy comparison mechanics
+        run: |
+          uv run kilnworks compare --dataset default --questions evals/smoke-compare.jsonl \
+            --yes --apply --report compare-report
+          uv run python -c "import json; r = json.load(open('compare-report/report.json')); assert r['decision']['winner'] == 'fake-echo' and r['applied'], r['decision']"

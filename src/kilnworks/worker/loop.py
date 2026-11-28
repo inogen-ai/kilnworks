@@ -9,6 +9,7 @@ import psycopg
 
 from kilnworks.adapters.jobqueue import Job, PgJobQueue
 from kilnworks.adapters.sources.singlefile import SingleFileSource
+from kilnworks.core.strategies import DEFAULT_DATASET
 from kilnworks.db.connection import connect
 from kilnworks.settings import Settings
 from kilnworks.wiring import Services, build_services_with_conn
@@ -44,7 +45,11 @@ def _process(job: Job, services: Services, queue: PgJobQueue, timeout_seconds: f
         media=services.media,
     )
     with _time_limit(timeout_seconds):
-        report = services.ingestion.ingest(source, user_id=job.created_by)
+        report = services.ingestion.ingest(
+            source,
+            user_id=job.created_by,
+            dataset=job.payload.get("dataset", DEFAULT_DATASET),
+        )
     if report.failed:
         queue.fail(job, report.failed[0][1])
     else:
@@ -52,12 +57,13 @@ def _process(job: Job, services: Services, queue: PgJobQueue, timeout_seconds: f
 
 
 def _cleanup_upload(job: Job) -> None:
-    """Uploaded files are consumed at ingestion; once a job is terminal the copy
-    under data/uploads is orphaned. Best-effort delete: missing_ok=True still
-    raises on e.g. a permission error or a directory, so any OSError is swallowed
-    here rather than left to crash the worker loop."""
+    """A successfully ingested upload is kept as the document's original (strategies
+    that re-index from originals need it), so only a job that ended failed has its file
+    removed. Best-effort delete: missing_ok=True still raises on e.g. a permission error
+    or a directory, so any OSError is swallowed here rather than left to crash the
+    worker loop."""
     path = job.payload.get("path")
-    if job.kind == "ingest_upload" and path:
+    if job.kind == "ingest_upload" and job.status == "failed" and path:
         try:
             Path(path).unlink(missing_ok=True)
         except OSError as exc:

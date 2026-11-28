@@ -8,6 +8,7 @@ import psycopg
 import pytest
 
 from kilnworks.adapters.jobqueue import Job, PgJobQueue
+from kilnworks.adapters.pg_datasets import PgDatasetStore
 from kilnworks.db.connection import connect, init_db
 from kilnworks.settings import Settings
 from kilnworks.worker.loop import (
@@ -84,7 +85,7 @@ def test_time_limit_raises_and_cleans_up():
     time.sleep(0.1)  # were the timer still armed, it would fire here and kill the test
 
 
-def test_worker_cleans_up_upload_file_on_success(pg_url, tmp_path):
+def test_worker_keeps_upload_file_on_success(pg_url, tmp_path):
     conn = connect(pg_url)
     init_db(conn)
     upload = tmp_path / "upload.md"
@@ -97,7 +98,7 @@ def test_worker_cleans_up_upload_file_on_success(pg_url, tmp_path):
     processed = run_worker(_settings(pg_url), once=True)
     assert processed == 1
     assert queue.get(job_id).status == "done"
-    assert not upload.exists()
+    assert upload.exists()  # kept as the document's original
     conn.execute("TRUNCATE documents CASCADE")
     conn.execute("TRUNCATE cost_events")
     conn.execute("TRUNCATE jobs")
@@ -158,7 +159,7 @@ def test_cleanup_upload_never_raises_on_unlink_error(monkeypatch, capsys):
         id=1,
         kind="ingest_upload",
         payload={"path": "/tmp/undeletable.md"},
-        status="done",
+        status="failed",
         attempts=1,
         max_attempts=3,
     )
@@ -171,6 +172,41 @@ def test_cleanup_upload_never_raises_on_unlink_error(monkeypatch, capsys):
     _cleanup_upload(job)  # must not raise: best-effort cleanup can't crash the worker
 
     assert "worker:" in capsys.readouterr().err
+
+
+def test_cleanup_upload_keeps_file_of_a_done_job(tmp_path):
+    kept = tmp_path / "kept.md"
+    kept.write_text("original")
+    job = Job(
+        id=1, kind="ingest_upload", payload={"path": str(kept)},
+        status="done", attempts=1, max_attempts=3,
+    )
+    _cleanup_upload(job)
+    assert kept.exists()
+
+
+def test_worker_ingests_into_the_payload_dataset(pg_url, tmp_path):
+    conn = connect(pg_url)
+    init_db(conn)
+    reports = PgDatasetStore(conn).create("reports")
+    upload = tmp_path / "q3.md"
+    upload.write_text("# Q3\n\nrevenue grew")
+    queue = PgJobQueue(conn)
+    try:
+        job_id = queue.enqueue(
+            "ingest_upload",
+            {"path": str(upload), "acl_tags": ["public"], "title": "q3", "dataset": "reports"},
+        )
+        assert run_worker(_settings(pg_url), once=True) == 1
+        assert queue.get(job_id).status == "done"
+        row = conn.execute("SELECT title, dataset_id FROM documents").fetchone()
+        assert row == ("q3", reports.id)
+    finally:
+        conn.execute("TRUNCATE documents CASCADE")
+        conn.execute("DELETE FROM datasets WHERE name <> 'default'")
+        conn.execute("TRUNCATE cost_events")
+        conn.execute("TRUNCATE jobs")
+        conn.close()
 
 
 def test_run_worker_rejects_lease_not_exceeding_timeout(monkeypatch):

@@ -32,8 +32,15 @@ it needs no API keys:
     uv run kilnworks ingest evals/smoke-corpus
     uv run kilnworks eval evals/smoke.jsonl --limit 1 \
       --min-hit-rate 1.0 --min-citation-rate 1.0 --min-faithfulness 1.0
+    uv run kilnworks compare --dataset default --questions evals/smoke-compare.jsonl \
+      --yes --apply --report compare-report
+    uv run python -c "import json; r = json.load(open('compare-report/report.json')); assert r['decision']['winner'] == 'fake-echo' and r['applied'], r['decision']"
 
-This is exactly what CI runs (see `.github/workflows/ci.yml`). It catches pipeline
+The last two commands check the comparison mechanics: with fake providers, `compare`
+runs every strategy, and the fake `fake-echo` strategy, which answers with the best
+matching document, must win and be applied. It switches the `default` dataset to
+`fake-echo`, so run it last, against a throwaway database, and delete `compare-report/`
+afterwards. This is exactly what CI runs (see `.github/workflows/ci.yml`). It catches pipeline
 regressions mechanically — it is not a quality benchmark. See the README's Evals
 section for how to run evals against real providers with a golden dataset.
 

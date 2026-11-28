@@ -17,14 +17,28 @@ from kilnworks.adapters.media.transcribe_openai import OpenAIWhisper
 from kilnworks.adapters.media.vision_anthropic import AnthropicVision
 from kilnworks.adapters.media.vision_ollama import OllamaVision
 from kilnworks.adapters.media.vision_openai import OpenAIVision
+from kilnworks.adapters.pg_datasets import PgDatasetStore
 from kilnworks.adapters.pgvector_store import PgVectorStore
+from kilnworks.adapters.strategies.chunked import ChunkStrategy
+from kilnworks.adapters.strategies.contextual import ContextualStrategy
+from kilnworks.adapters.strategies.fake import FakeBlankStrategy, FakeEchoStrategy
+from kilnworks.adapters.strategies.hybrid import HybridStrategy
 from kilnworks.core.chunking import HeadingAwareChunker
 from kilnworks.core.connectors import ConnectorRegistry
 from kilnworks.core.ingestion import IngestionService
-from kilnworks.core.ports import MediaExtractor, Transcriber, VisionExtractor
-from kilnworks.core.query import QueryService
+from kilnworks.core.ports import LLMProvider, MediaExtractor, Transcriber, VisionExtractor
+from kilnworks.core.query import (
+    NO_ANSWER_TEXT,
+    SYSTEM_PROMPT,
+    QueryService,
+    effective_system_prompt,
+)
+from kilnworks.core.strategies import RagStrategy, StrategyManager, StrategyRegistry
 from kilnworks.costmeter import PgCostLedger
+from kilnworks.costmeter.prices import PriceTable, load_price_table
 from kilnworks.db.connection import connect
+from kilnworks.evals.compare import Comparator
+from kilnworks.evals.judge import Judge, LLMJudge, SubstringJudge
 from kilnworks.settings import Settings
 
 logger = logging.getLogger(__name__)
@@ -36,6 +50,12 @@ class Services:
     query: QueryService
     media: MediaExtractor
     connectors: ConnectorRegistry
+    store: PgVectorStore
+    datasets: PgDatasetStore
+    strategies: StrategyRegistry
+    manager: StrategyManager
+    cost: LedgerCostRecorder
+    llm: LLMProvider
 
 
 MAX_EMBEDDING_DIMENSIONS = 2000
@@ -71,8 +91,18 @@ def validate_provider_settings(settings: Settings) -> None:
         raise ValueError(
             "KILNWORKS_OIDC_ISSUER and KILNWORKS_OIDC_CLIENT_ID must be set together"
         )
+    if bool(settings.judge_provider) != bool(settings.judge_model):
+        raise ValueError(
+            "KILNWORKS_JUDGE_PROVIDER and KILNWORKS_JUDGE_MODEL must be set together"
+        )
     if settings.fake_providers:
         return
+    if settings.judge_provider and settings.judge_provider not in (
+        "openai",
+        "anthropic",
+        "ollama",
+    ):
+        raise ValueError(f"unknown judge provider: {settings.judge_provider!r}")
     if settings.embedding_provider not in ("openai", "ollama"):
         raise ValueError(f"unknown embedding provider: {settings.embedding_provider!r}")
     if settings.chat_provider not in ("openai", "anthropic", "ollama"):
@@ -85,6 +115,7 @@ def validate_provider_settings(settings: Settings) -> None:
         )
     uses_openai = (
         settings.chat_provider == "openai"
+        or settings.judge_provider == "openai"
         or settings.embedding_provider == "openai"
         or settings.vision_provider == "openai"
         or settings.transcription_provider == "openai"
@@ -94,7 +125,9 @@ def validate_provider_settings(settings: Settings) -> None:
             "KILNWORKS_OPENAI_API_KEY is not set; set it or use KILNWORKS_FAKE_PROVIDERS=true"
         )
     uses_anthropic = (
-        settings.chat_provider == "anthropic" or settings.vision_provider == "anthropic"
+        settings.chat_provider == "anthropic"
+        or settings.judge_provider == "anthropic"
+        or settings.vision_provider == "anthropic"
     )
     if uses_anthropic and not settings.anthropic_api_key:
         raise ValueError(
@@ -154,25 +187,39 @@ def _build_embedder(settings: Settings):
     raise ValueError(f"unknown embedding provider: {settings.embedding_provider!r}")
 
 
-def _build_llm(settings: Settings):
+def _build_llm(settings: Settings, provider: str | None = None, model: str | None = None):
+    """Build a chat LLM. With no arguments: the configured chat provider and model. A
+    judge passes its own provider and model; API keys and base URLs are shared."""
     if settings.fake_providers:
         return FakeLLM()
-    if settings.chat_provider == "openai":
-        return OpenAIChat(api_key=settings.openai_api_key, model=settings.chat_model)
-    if settings.chat_provider == "anthropic":
+    provider = provider or settings.chat_provider
+    if provider == "openai":
+        return OpenAIChat(api_key=settings.openai_api_key, model=model or settings.chat_model)
+    if provider == "anthropic":
         return AnthropicChat(
             api_key=settings.anthropic_api_key,
-            model=settings.anthropic_model,
+            model=model or settings.anthropic_model,
             max_tokens=settings.anthropic_max_tokens,
         )
-    if settings.chat_provider == "ollama":
+    if provider == "ollama":
         return OllamaChat(
             base_url=settings.ollama_base_url,
-            model=settings.ollama_chat_model,
+            model=model or settings.ollama_chat_model,
             num_ctx=settings.ollama_num_ctx,
             timeout=settings.ollama_timeout_seconds,
         )
-    raise ValueError(f"unknown chat provider: {settings.chat_provider!r}")
+    raise ValueError(f"unknown chat provider: {provider!r}")
+
+
+def _chat_model_name(settings: Settings) -> str:
+    """The configured chat model of the active chat provider."""
+    if settings.fake_providers:
+        return "fake"
+    return {
+        "openai": settings.chat_model,
+        "anthropic": settings.anthropic_model,
+        "ollama": settings.ollama_chat_model,
+    }[settings.chat_provider]
 
 
 def _build_vision(settings: Settings) -> VisionExtractor | None:
@@ -247,7 +294,30 @@ def build_judge(settings: Settings):
     """Build the LLM used to judge answer faithfulness for `kilnworks eval`."""
     if settings.fake_providers:
         return FakeLLM(reply="YES — the context fully supports the answer. [1]")
+    if settings.judge_provider:
+        return _build_llm(settings, settings.judge_provider, settings.judge_model)
     return _build_llm(settings)
+
+
+def build_compare_judge(settings: Settings) -> Judge:
+    """The judge for strategy comparisons: offline substring matching under fake
+    providers, else an LLM (the chat model unless a judge model is configured)."""
+    if settings.fake_providers:
+        return SubstringJudge()
+    return LLMJudge(build_judge(settings), self_judged=not settings.judge_provider)
+
+
+def build_price_table(settings: Settings) -> PriceTable:
+    free = ["fake", "fake-embedder"]
+    if settings.chat_provider == "ollama":
+        free.append(settings.ollama_chat_model)
+    if settings.embedding_provider == "ollama":
+        free.append(settings.ollama_embedding_model)
+    if settings.judge_provider == "ollama":
+        free.append(settings.judge_model)
+    if settings.vision_provider == "ollama":
+        free.append(settings.vision_model)
+    return load_price_table(settings.model_prices, free_models=free)
 
 
 def build_connector_registry(settings: Settings) -> ConnectorRegistry:
@@ -298,12 +368,32 @@ def build_services_prepared(settings: Settings, conn) -> Services:
     llm = _build_llm(settings)
     media = build_media_extractor(settings)
     registry = build_connector_registry(settings)
+    datasets = PgDatasetStore(conn)
+    chunk_args = dict(
+        store=store,
+        chunker=HeadingAwareChunker(),
+        embedder=embedder,
+        llm=llm,
+        system_prompt=effective_system_prompt(
+            settings.system_prompt or SYSTEM_PROMPT, settings.answer_language
+        ),
+        no_answer_text=settings.no_answer_text or NO_ANSWER_TEXT,
+        chat_model=_chat_model_name(settings),
+    )
+    vector = ChunkStrategy(**chunk_args)
+    hybrid = HybridStrategy(**chunk_args)
+    contextual = ContextualStrategy(**chunk_args)
+    registered: list[RagStrategy] = [vector, hybrid, contextual]
+    if settings.fake_providers:
+        registered += [FakeEchoStrategy(datasets), FakeBlankStrategy()]
+    strategies = StrategyRegistry(registered)
     return Services(
         ingestion=IngestionService(
-            store=store, chunker=HeadingAwareChunker(), embedder=embedder, cost=cost
+            store=store, datasets=datasets, strategies=strategies, cost=cost,
+            max_index_tokens_per_document=settings.max_index_tokens_per_document,
         ),
         query=QueryService(
-            embedder, store, llm, cost=cost,
+            datasets, strategies, llm, cost=cost,
             connector_registry=registry,
             connector_timeout=settings.connector_timeout,
             connector_result_limit=settings.connector_result_limit,
@@ -314,4 +404,21 @@ def build_services_prepared(settings: Settings, conn) -> Services:
         ),
         media=media,
         connectors=registry,
+        store=store,
+        datasets=datasets,
+        strategies=strategies,
+        manager=StrategyManager(strategies, datasets),
+        cost=cost,
+        llm=llm,
+    )
+
+
+def build_comparator(settings: Settings, services: Services) -> Comparator:
+    return Comparator(
+        services.manager,
+        services.strategies,
+        services.datasets,
+        build_compare_judge(settings),
+        build_price_table(settings),
+        cost=services.cost,
     )

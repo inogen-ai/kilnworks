@@ -25,6 +25,10 @@ def conn(pg_url):
     init_db(conn)
     yield conn
     conn.execute("TRUNCATE documents CASCADE")
+    conn.execute("DELETE FROM datasets WHERE name <> 'default'")
+    conn.execute(
+        "UPDATE datasets SET active_strategy = 'vector', maintained_strategies = '{vector}'"
+    )
     conn.execute("TRUNCATE cost_events")
     conn.execute("TRUNCATE users")
     conn.execute("TRUNCATE jobs")

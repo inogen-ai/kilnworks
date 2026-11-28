@@ -1,3 +1,8 @@
+# `from __future__ import annotations` is load-bearing here: this module defines a class
+# with a method named `list`, which shadows the builtin inside the class body, so a later
+# `-> list[...]` annotation fails at import on Python 3.12/3.13 unless annotations are lazy.
+from __future__ import annotations
+
 from collections.abc import Iterator, Sequence
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
@@ -13,6 +18,7 @@ from kilnworks.core.models import (
     RetrievedChunk,
     SourceFailure,
 )
+from kilnworks.core.strategies import DEFAULT_DATASET_ID, Dataset, SourceItem
 
 
 class Embedder(Protocol):
@@ -27,20 +33,28 @@ class DocumentSource(Protocol):
 
 
 class DocumentStore(Protocol):
-    def upsert_document(self, doc: Document) -> UUID: ...
+    def upsert_document(self, doc: Document, dataset_id: UUID = DEFAULT_DATASET_ID) -> UUID: ...
+
+    def merge_document_metadata(self, document_id: UUID, extra: dict[str, object]) -> None: ...
 
     def mark_document(self, document_id: UUID, status: str, error: str | None = None) -> None: ...
 
     def transaction(self) -> AbstractContextManager: ...
 
-    def record_ingest_failure(self, source_uri: str, error: str) -> None: ...
+    def record_ingest_failure(
+        self, source_uri: str, error: str, dataset_id: UUID = DEFAULT_DATASET_ID
+    ) -> None: ...
 
     def delete_document(self, document_id: UUID, principals: Sequence[str]) -> bool: ...
 
 
 class VectorIndex(Protocol):
     def upsert_chunks(
-        self, chunks: Sequence[Chunk], embeddings: Sequence[Sequence[float]]
+        self,
+        chunks: Sequence[Chunk],
+        embeddings: Sequence[Sequence[float]],
+        strategy: str = "vector",
+        contexts: Sequence[str] | None = None,
     ) -> None: ...
 
     def search(
@@ -49,7 +63,23 @@ class VectorIndex(Protocol):
         principals: Sequence[str],
         limit: int = 8,
         source_ids: Sequence[UUID] | None = None,
+        dataset_id: UUID = DEFAULT_DATASET_ID,
+        strategy: str = "vector",
     ) -> list[RetrievedChunk]: ...
+
+    def keyword_search(
+        self,
+        query: str,
+        principals: Sequence[str],
+        limit: int = 8,
+        source_ids: Sequence[UUID] | None = None,
+        dataset_id: UUID = DEFAULT_DATASET_ID,
+        strategy: str = "hybrid",
+    ) -> list[RetrievedChunk]: ...
+
+    def delete_chunks(
+        self, dataset_id: UUID, strategy: str, document_ids: Sequence[UUID] | None = None
+    ) -> None: ...
 
     def delete_document_chunks(self, document_id: UUID) -> None: ...
 
@@ -105,3 +135,24 @@ class CostRecorder(Protocol):
         context: str,
         user_id: str | None = None,
     ) -> None: ...
+
+
+class DatasetStore(Protocol):
+    def create(self, name: str) -> Dataset: ...  # ValueError on bad or duplicate name
+
+    def get(self, name: str) -> Dataset: ...  # raises UnknownDataset
+
+    def list(self) -> list[Dataset]: ...
+
+    def set_strategies(self, dataset_id: UUID, active: str, maintained: Sequence[str]) -> None: ...
+
+    def items(self, dataset_id: UUID) -> list[SourceItem]: ...  # ready, has content, by title
+
+    def missing_content(self, dataset_id: UUID) -> int: ...  # ready documents whose content IS NULL
+
+    def count_documents(self, dataset_id: UUID) -> int: ...  # every status
+
+    def acl_signatures(self, dataset_id: UUID) -> set[tuple[str, ...]]: ...  # sorted tag tuples
+
+    # Serialises ingestion into a dataset with switching its strategy; held for the block.
+    def lock(self, dataset_id: UUID) -> AbstractContextManager[None]: ...

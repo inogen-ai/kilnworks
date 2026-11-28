@@ -4,6 +4,12 @@
   filter applies. A principal whose accessible chunks are a small minority of the
   corpus can receive fewer than `limit` results even when matches exist. Revisit
   with pgvector iterative scans / `hnsw.ef_search` tuning when corpora grow (M3).
+- **HNSW recall across datasets and strategies:** every dataset's and every strategy's
+  chunks share one table and one approximate (HNSW) index, and retrieval filters by
+  dataset, strategy and access tags after that index picks its candidates. Kilnworks falls
+  back to an exact scan when that leaves fewer results than requested, but a full-looking
+  result list can still have lower recall on a small dataset that shares the table with a
+  much larger one.
 - **Fence handling in the chunker is a naive toggle** (``` and ~~~ are
   interchangeable; an unterminated fence suppresses heading detection to EOF).
 - **Embedding dimensions are configurable but not hot-swappable:** `KILNWORKS_EMBEDDING_DIMENSIONS`
@@ -31,17 +37,20 @@
   the job a subsequent worker has since reclaimed and re-claimed.
 - **No reverse proxy in the compose topology:** multipart bodies are fully received before
   the size cap applies. Put a body-size-limiting proxy in front for internet exposure.
-- **Orphaned upload files:** cleaned up by the worker once a job reaches a terminal
-  state (`done` or `failed`); a worker crash between finishing a job and this cleanup
-  can still leave a file behind.
+- **Orphaned upload files:** a failed job's file is removed by the worker (a successful
+  one is kept as the document's original, see below); a worker crash between finishing a
+  job and this cleanup can still leave a file behind.
 - **The built-in UI keeps its bearer token in `sessionStorage`**, which is readable by any
   XSS in the same origin; this is acceptable for the single-origin built-in UI, but
   hardened deployments should use httpOnly-cookie auth instead.
 - **Faithfulness is LLM-as-judge**, subject to judge model error; a judge may hallucinate
   or make subjective calls on grounding. The judge's correctness depends on the model
   and prompt, not on ground-truth labels.
-- **The judge is the same model/provider as the generator** (self-judging bias); there
-  is no separate judge-model override yet.
+- **The judge defaults to the same model/provider as the generator** (self-judging
+  bias). `KILNWORKS_JUDGE_PROVIDER` and `KILNWORKS_JUDGE_MODEL` (set together) select an
+  independent judge, used both by `kilnworks compare` and for the faithfulness judge of
+  `kilnworks eval`. When they are unset the chat model grades its own answers, and
+  `compare` warns about it.
 - **With fake providers, all eval metrics exercise the pipeline mechanically, not
   semantically.** The fake embedder (SHA256-based exact-match ranking) and fake LLM
   (canned responses) do not reflect real retrieval or generation quality. Deterministic
@@ -126,3 +135,23 @@
   no cross-request limit on how many connector subprocesses can be spawned at once —
   many simultaneous requests against connector-heavy configs can still spike process/
   file-descriptor usage on the host.
+- **A question is asked of one dataset, and there is no per-question routing:** `ask`,
+  `eval` and `/ask` use the dataset named (default `default`) and its single active
+  strategy. Nothing chooses a dataset or strategy per question.
+- **Documents ingested before datasets existed need re-ingesting** before `kilnworks
+  compare` or `kilnworks dataset use` can build a new index for them, because their text
+  was not stored. Asking questions of them with `vector` keeps working.
+- **Uploaded originals are now kept on disk** under `<data_dir>/originals/<dataset>/`
+  (previously removed once the job finished), so disk use grows with what you upload.
+- **`hybrid` keyword search uses the `english` Postgres text-search configuration:**
+  stemming and stop words are English, so keyword matching is weaker for other languages
+  (the vector half still works).
+- **Generated question sets contain no image-native questions:** `kilnworks evalset
+  generate` writes only `lookup`, `multi_hop`, `aggregate` and `summary` questions from
+  extracted text. Questions whose answer exists only in a chart or picture (`visual`) must be
+  written by hand until the pixel stage.
+- **Tokens spent inside a provider call that itself fails are not recorded** in the cost
+  ledger or counted in a comparison: only calls that return are metered.
+- **`dataset use` and `compare --apply` switch the dataset before removing the old
+  index.** If removing it fails, the dataset already serves from the new strategy and the
+  old index is left behind, unused and taking space.

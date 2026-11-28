@@ -1,5 +1,7 @@
 import json
+from collections.abc import Sequence
 from pathlib import Path
+from typing import Literal
 
 from pydantic import BaseModel, Field, ValidationError
 
@@ -7,6 +9,9 @@ from pydantic import BaseModel, Field, ValidationError
 class EvalCase(BaseModel):
     question: str = Field(..., min_length=1)
     expected_sources: list[str] = Field(..., min_length=1)
+    expected_answer: str = ""
+    question_type: Literal["lookup", "multi_hop", "aggregate", "summary", "visual"] = "lookup"
+    locator: str | None = None
 
 
 def load_cases(path: Path) -> list[EvalCase]:
@@ -23,3 +28,9 @@ def load_cases(path: Path) -> list[EvalCase]:
     if not cases:
         raise ValueError(f"no eval cases in {path}")
     return cases
+
+
+def dump_cases(cases: Sequence[EvalCase], path: Path) -> None:
+    """Write eval cases as JSONL, one JSON object per line."""
+    lines = [case.model_dump_json() for case in cases]
+    path.write_text("".join(line + "\n" for line in lines), encoding="utf-8")

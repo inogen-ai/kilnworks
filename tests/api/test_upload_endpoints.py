@@ -1,7 +1,9 @@
 from pathlib import Path
 
 from kilnworks.adapters.jobqueue import PgJobQueue
+from kilnworks.adapters.pg_datasets import PgDatasetStore
 from kilnworks.db.connection import connect
+from kilnworks.worker.loop import run_worker
 
 from tests.api.test_ask_endpoints import _token
 from tests.api.test_auth_endpoints import _register
@@ -12,8 +14,11 @@ def _headers(client, api_settings, principals=("public",), email="up@example.com
     return {"Authorization": f"Bearer {_token(client, email=email)}"}
 
 
-def _upload(client, headers, filename="guide.md", content=b"# G\n\nbody", acl=None):
-    data = {"acl_tags": list(acl)} if acl else {}
+def _upload(client, headers, filename="guide.md", content=b"# G\n\nbody", acl=None,
+            dataset=None):
+    data: dict = {"acl_tags": list(acl)} if acl else {}
+    if dataset is not None:
+        data["dataset"] = dataset
     return client.post(
         "/documents",
         headers=headers,
@@ -40,8 +45,9 @@ def test_upload_enqueues_job(client, api_settings, tmp_path, monkeypatch):
     assert job.kind == "ingest_upload"
     assert job.payload["title"] == "guide"
     assert job.payload["acl_tags"] == ["public"]
-    assert job.payload["path"].startswith(str(tmp_path))
+    assert job.payload["path"].startswith(str(tmp_path.resolve() / "originals" / "default"))
     assert Path(job.payload["path"]).is_absolute()
+    assert job.payload["dataset"] == "default"
 
 
 def test_upload_defaults_acl_to_own_principals(client, api_settings, tmp_path, monkeypatch):
@@ -100,3 +106,51 @@ def test_job_status_scoped_to_creator(client, api_settings, tmp_path, monkeypatc
 
     owner_response = client.get(f"/jobs/{job_id}", headers=owner_headers)
     assert owner_response.status_code == 200
+
+
+def test_upload_to_named_dataset_keeps_original_after_ingest(client, api_settings, tmp_path,
+                                                            monkeypatch):
+    monkeypatch.setattr(api_settings, "data_dir", str(tmp_path))
+    conn = connect(api_settings.database_url)
+    reports = PgDatasetStore(conn).create("reports")
+    headers = _headers(client, api_settings, email="keep@example.com")
+    response = _upload(client, headers, filename="q3.md", content=b"# Q3\n\nup", dataset="reports")
+    assert response.status_code == 202
+    job = PgJobQueue(conn).get(response.json()["job_id"])
+    assert job.payload["dataset"] == "reports"
+
+    assert run_worker(api_settings, once=True) == 1
+
+    assert PgJobQueue(conn).get(job.id).status == "done"
+    kept = Path(job.payload["path"])
+    assert kept.exists()
+    assert kept.parent == tmp_path.resolve() / "originals" / "reports"
+    row = conn.execute("SELECT dataset_id, original_path, source_uri FROM documents").fetchone()
+    conn.close()
+    assert row == (reports.id, str(kept), kept.as_uri())
+
+
+def test_upload_to_unknown_dataset_is_404(client, api_settings, tmp_path, monkeypatch):
+    monkeypatch.setattr(api_settings, "data_dir", str(tmp_path))
+    headers = _headers(client, api_settings, email="nods@example.com")
+    response = _upload(client, headers, dataset="nope")
+    assert response.status_code == 404
+    assert response.json()["detail"] == "unknown dataset 'nope'"
+    assert not (tmp_path / "originals").exists()
+
+
+def test_failed_ingest_removes_the_kept_file(client, api_settings, tmp_path, monkeypatch):
+    monkeypatch.setattr(api_settings, "data_dir", str(tmp_path))
+    headers = _headers(client, api_settings, email="bad@example.com")
+    response = _upload(
+        client, headers, filename="bad.pdf", content=b"%PDF-not really"
+    )
+    conn = connect(api_settings.database_url)
+    job = PgJobQueue(conn).get(response.json()["job_id"])
+    assert Path(job.payload["path"]).exists()
+
+    run_worker(api_settings, once=True)
+
+    assert PgJobQueue(conn).get(job.id).status == "failed"
+    conn.close()
+    assert not Path(job.payload["path"]).exists()
