@@ -13,6 +13,7 @@ from kilnworks.core.models import (
     RetrievedChunk,
     SourceFailure,
 )
+from kilnworks.core.strategies import Dataset, SourceItem
 
 
 class Embedder(Protocol):
@@ -105,3 +106,19 @@ class CostRecorder(Protocol):
         context: str,
         user_id: str | None = None,
     ) -> None: ...
+
+
+class DatasetStore(Protocol):
+    def create(self, name: str) -> Dataset: ...  # ValueError on bad or duplicate name
+
+    def get(self, name: str) -> Dataset: ...  # raises UnknownDataset
+
+    def list(self) -> list[Dataset]: ...
+
+    def set_strategies(self, dataset_id: UUID, active: str, maintained: Sequence[str]) -> None: ...
+
+    def items(self, dataset_id: UUID) -> list[SourceItem]: ...  # ready, has content, by title
+
+    def missing_content(self, dataset_id: UUID) -> int: ...  # ready documents whose content IS NULL
+
+    def acl_signatures(self, dataset_id: UUID) -> set[tuple[str, ...]]: ...  # sorted tag tuples

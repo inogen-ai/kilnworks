@@ -40,6 +40,7 @@ class Document(BaseModel):
     # out rather than failing ingestion. `chunk_count` is added by the ingestion
     # service once chunking is done. Surfaced to the UI via GET /documents.
     metadata: dict[str, object] = Field(default_factory=dict)
+    original_path: str | None = None
 
 
 class Chunk(BaseModel):
@@ -77,6 +78,7 @@ class Answer(BaseModel):
     text: str
     citations: list[Citation]
     model: str = ""
+    notes: list[str] = []
 
 
 class SourceFailure(BaseModel):
