@@ -309,6 +309,10 @@ def build_price_table(settings: Settings) -> PriceTable:
         free.append(settings.ollama_chat_model)
     if settings.embedding_provider == "ollama":
         free.append(settings.ollama_embedding_model)
+    if settings.judge_provider == "ollama":
+        free.append(settings.judge_model)
+    if settings.vision_provider == "ollama":
+        free.append(settings.vision_model)
     return load_price_table(settings.model_prices, free_models=free)
 
 

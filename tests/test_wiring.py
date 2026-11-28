@@ -612,3 +612,27 @@ def test_price_table_applies_overrides(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     table = build_price_table(Settings(model_prices='{"m": [1, 2]}'))
     assert table.cost("m", 10**6, 10**6) == 3.0
+
+
+def test_price_table_treats_an_ollama_judge_model_as_free(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    table = build_price_table(
+        Settings(openai_api_key="sk", judge_provider="ollama", judge_model="qwen-judge")
+    )
+    assert table.cost("qwen-judge", 10**6) == 0.0
+
+
+def test_price_table_treats_an_ollama_vision_model_as_free(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    table = build_price_table(
+        Settings(openai_api_key="sk", vision_provider="ollama", vision_model="llava-local")
+    )
+    assert table.cost("llava-local", 10**6) == 0.0
+
+
+def test_price_table_leaves_an_unknown_openai_judge_model_unpriced(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    table = build_price_table(
+        Settings(openai_api_key="sk", judge_provider="openai", judge_model="gpt-unknown")
+    )
+    assert table.cost("gpt-unknown", 10**6) is None
