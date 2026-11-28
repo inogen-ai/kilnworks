@@ -104,6 +104,13 @@ def _markdown(world: World) -> list[dict]:
                "multi_hop")
         )
 
+    for g in picked:
+        rooms = sorted(k.room for k in world.kilns if k.max_cone >= g.cone)
+        qs.append(
+            _q(f"Which rooms house the kilns able to reach the firing cone of the {g.name} glaze?",
+               _names(rooms), ["glaze-handbook", "kiln-manual"], "multi_hop")
+        )
+
     qs.append(
         _q("What are the recorded causes of failed firings?", _names(CAUSES), safety, "summary")
     )

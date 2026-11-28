@@ -64,9 +64,12 @@ def test_generate_overwrites_and_returns_dataset_directories(tmp_path):
     assert paths == {"markdown": tmp_path / "markdown"}
 
 
-def test_unbuilt_datasets_raise_not_implemented(tmp_path):
+def test_unbuilt_datasets_raise_not_implemented_before_writing(tmp_path):
     with pytest.raises(NotImplementedError):
-        generate(tmp_path, 7, ["pdf"])
+        generate(tmp_path, 7, ["markdown", "pdf"])
+    with pytest.raises(NotImplementedError):
+        generate(tmp_path)
+    assert list(tmp_path.iterdir()) == []
 
 
 @pytest.mark.parametrize("name", NAMES)
@@ -82,6 +85,9 @@ def test_questions_are_well_formed(name, tmp_path):
         assert ".md" not in case.question and ".txt" not in case.question
     counts = Counter(c.question_type for c in cases)
     assert counts["lookup"] >= 12 and counts["multi_hop"] >= 5 and counts["summary"] >= 3
+    multi = [c for c in cases if c.question_type == "multi_hop"]
+    assert all(1 <= len(set(c.expected_sources)) <= 2 for c in multi)
+    assert sum(len(set(c.expected_sources)) == 2 for c in multi) >= 5
     if name == "tables":
         assert counts["aggregate"] >= 10
     else:
@@ -102,12 +108,17 @@ def test_every_corpus_file_parses_with_kilnworks(name, tmp_path):
 
 def test_lookup_answers_appear_in_their_source_file(tmp_path):
     root = generate(tmp_path, 7, ["markdown"])["markdown"]
+    glazes = build_world(7).glazes
     for case in load_cases(root / "questions.jsonl"):
         if case.question_type != "lookup":
             continue
         (stem,) = case.expected_sources
         text = (root / "corpus" / f"{stem}.md").read_text(encoding="utf-8")
         assert case.expected_answer in text, case.question
+        if stem == "glaze-handbook":
+            glaze = next(g for g in glazes if g.name in case.question)
+            section = text.split(f"## {glaze.name}\n", 1)[1].split("\n## ", 1)[0]
+            assert case.expected_answer in section, case.question
 
 
 def test_aggregate_answer_matches_recomputation(tmp_path):

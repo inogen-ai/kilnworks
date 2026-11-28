@@ -17,11 +17,12 @@ def generate(out: Path, seed: int = 7, datasets: Sequence[str] = DATASETS) -> di
     unknown = [name for name in datasets if name not in DATASETS]
     if unknown:
         raise ValueError(f"unknown dataset(s): {', '.join(unknown)}")
+    missing = [name for name in datasets if name not in _WRITERS]
+    if missing:
+        raise NotImplementedError(f"dataset(s) not implemented yet: {', '.join(missing)}")
     world = build_world(seed)
     paths: dict[str, Path] = {}
     for name in datasets:
-        if name not in _WRITERS:
-            raise NotImplementedError(f"dataset {name!r} is not implemented yet")
         directory = out / name
         _WRITERS[name](world, directory / "corpus")
         lines = [
