@@ -1,3 +1,5 @@
+import math
+import random
 from uuid import uuid4
 
 from kilnworks.adapters.embedders.fake import FakeEmbedder
@@ -295,3 +297,45 @@ def test_delete_chunks_for_some_documents_only(conn):
     assert conn.execute("SELECT document_id FROM chunks").fetchall() == [(b,)]
     store.delete_chunks(DEFAULT_DATASET_ID, "vector")
     assert conn.execute("SELECT count(*) FROM chunks").fetchone()[0] == 0
+
+
+def _unit_vectors(rng: random.Random, n: int, dims: int = 1536) -> list[list[float]]:
+    vectors = []
+    for _ in range(n):
+        v = [rng.gauss(0.0, 1.0) for _ in range(dims)]
+        norm = math.sqrt(sum(x * x for x in v))
+        vectors.append([x / norm for x in v])
+    return vectors
+
+
+def test_small_dataset_beside_a_large_one_still_finds_its_chunk(conn):
+    """The HNSW index picks candidates across every dataset before the dataset filter
+    applies; a small dataset must not come back empty because of a large neighbour."""
+    store = PgVectorStore(conn)
+    big = PgDatasetStore(conn).create("big")
+    rng = random.Random(1234)
+    target_vec, *noise = _unit_vectors(rng, 601)
+    target_doc = _seed_doc(store, "file:///target.md", "target", DEFAULT_DATASET_ID)
+    store.upsert_chunks(
+        [Chunk(document_id=target_doc, ordinal=0, text="target", acl_tags=["public"])],
+        [target_vec],
+    )
+    big_doc = _seed_doc(store, "file:///big.md", "noise", big.id)
+    store.upsert_chunks(
+        [
+            Chunk(document_id=big_doc, ordinal=i, text=f"noise {i}", acl_tags=["public"])
+            for i in range(len(noise))
+        ],
+        noise,
+    )
+    conn.execute("ANALYZE chunks")
+    # On a table this size the planner would scan exactly; these settings give it the plan
+    # it picks for a large table (the HNSW index, then the filters), without inserting
+    # thousands of rows. They only last for this test's connection.
+    for setting in ("enable_seqscan", "enable_bitmapscan", "enable_sort"):
+        conn.execute(f"SET {setting} = off")
+    # The query points away from the target, so the index's nearest candidates are all
+    # in the big dataset.
+    query = [-x for x in target_vec]
+    hits = store.search(query, ["public"], limit=8, dataset_id=DEFAULT_DATASET_ID)
+    assert [hit.text for hit in hits] == ["target"]

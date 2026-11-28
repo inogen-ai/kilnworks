@@ -4,6 +4,12 @@
   filter applies. A principal whose accessible chunks are a small minority of the
   corpus can receive fewer than `limit` results even when matches exist. Revisit
   with pgvector iterative scans / `hnsw.ef_search` tuning when corpora grow (M3).
+- **HNSW recall across datasets and strategies:** every dataset's and every strategy's
+  chunks share one table and one approximate (HNSW) index, and retrieval filters by
+  dataset, strategy and access tags after that index picks its candidates. Kilnworks falls
+  back to an exact scan when that leaves fewer results than requested, but a full-looking
+  result list can still have lower recall on a small dataset that shares the table with a
+  much larger one.
 - **Fence handling in the chunker is a naive toggle** (``` and ~~~ are
   interchangeable; an unterminated fence suppresses heading detection to EOF).
 - **Embedding dimensions are configurable but not hot-swappable:** `KILNWORKS_EMBEDDING_DIMENSIONS`

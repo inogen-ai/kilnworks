@@ -32,6 +32,8 @@ _SOURCE_FILTER = "  AND c.document_id = ANY(%(source_ids)s)\n"
 
 _VECTOR_SCORE = "       1 - (c.embedding <=> %(embedding)s) AS score"
 _VECTOR_ORDER = "ORDER BY c.embedding <=> %(embedding)s\nLIMIT %(limit)s\n"
+# The HNSW index cannot serve an ORDER BY on an expression, so this forces an exact scan.
+_EXACT_VECTOR_ORDER = "ORDER BY (c.embedding <=> %(embedding)s) + 0\nLIMIT %(limit)s\n"
 
 _TSQUERY = "replace(plainto_tsquery('english', %(q)s)::text, '&', '|')::tsquery"
 _KEYWORD_SCORE = f"       ts_rank_cd(c.tsv, {_TSQUERY}) AS score"
@@ -202,7 +204,12 @@ class PgVectorStore:
             "dataset_id": dataset_id,
             "strategy": strategy,
         }
-        return self._run(_VECTOR_SCORE, "", _VECTOR_ORDER, params, source_ids)
+        rows = self._run(_VECTOR_SCORE, "", _VECTOR_ORDER, params, source_ids)
+        if len(rows) < limit:
+            # The approximate index picks its candidates across every dataset, strategy and
+            # access tag before the filters apply, so a short list may be missing rows.
+            rows = self._run(_VECTOR_SCORE, "", _EXACT_VECTOR_ORDER, params, source_ids)
+        return rows
 
     def keyword_search(
         self,
