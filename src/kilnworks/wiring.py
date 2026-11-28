@@ -21,6 +21,7 @@ from kilnworks.adapters.pg_datasets import PgDatasetStore
 from kilnworks.adapters.pgvector_store import PgVectorStore
 from kilnworks.adapters.strategies.chunked import ChunkStrategy
 from kilnworks.adapters.strategies.fake import FakeBlankStrategy, FakeEchoStrategy
+from kilnworks.adapters.strategies.hybrid import HybridStrategy
 from kilnworks.core.chunking import HeadingAwareChunker
 from kilnworks.core.connectors import ConnectorRegistry
 from kilnworks.core.ingestion import IngestionService
@@ -322,18 +323,20 @@ def build_services_prepared(settings: Settings, conn) -> Services:
     media = build_media_extractor(settings)
     registry = build_connector_registry(settings)
     datasets = PgDatasetStore(conn)
-    vector = ChunkStrategy(
-        store,
-        HeadingAwareChunker(),
-        embedder,
-        llm,
+    chunk_args = dict(
+        store=store,
+        chunker=HeadingAwareChunker(),
+        embedder=embedder,
+        llm=llm,
         system_prompt=effective_system_prompt(
             settings.system_prompt or SYSTEM_PROMPT, settings.answer_language
         ),
         no_answer_text=settings.no_answer_text or NO_ANSWER_TEXT,
         chat_model=_chat_model_name(settings),
     )
-    registered: list[RagStrategy] = [vector]
+    vector = ChunkStrategy(**chunk_args)
+    hybrid = HybridStrategy(**chunk_args)
+    registered: list[RagStrategy] = [vector, hybrid]
     if settings.fake_providers:
         registered += [FakeEchoStrategy(datasets), FakeBlankStrategy()]
     strategies = StrategyRegistry(registered)

@@ -508,7 +508,7 @@ def test_fake_providers_register_fake_strategies(pg_url):
         ),
         conn,
     )
-    assert services.strategies.names() == ["vector", "fake-echo", "fake-blank"]
+    assert services.strategies.names() == ["vector", "hybrid", "fake-echo", "fake-blank"]
     assert services.datasets.get("default").active_strategy == "vector"
     assert services.store is not None
     assert services.ingestion._max_index_tokens == 500
@@ -522,5 +522,5 @@ def test_real_providers_do_not_register_fake_strategies(pg_url):
         Settings(database_url=pg_url, fake_providers=False, openai_api_key="sk-test"),
         conn,
     )
-    assert services.strategies.names() == ["vector"]
+    assert services.strategies.names() == ["vector", "hybrid"]
     conn.close()
