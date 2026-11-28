@@ -25,7 +25,7 @@ A strategy decides how a dataset's documents are indexed and how passages are fo
 for a question.
 
 - `vector`: embeds chunks and finds the ones closest to the question. This is the
-  default and the baseline every comparison is measured against.
+  default for every dataset.
 - `hybrid`: runs a keyword search (Postgres full-text search with the `english`
   configuration) and a vector search, merges them with reciprocal rank fusion, then
   asks the chat model to rerank the merged passages. It costs one extra model call per
@@ -53,8 +53,8 @@ This uses a real chat and embedding provider; see
    ambiguous, or trivial, and fix reference answers that are off. The comparison is
    only as good as this file. You can also write your own file in the same format.
 
-4. Compare. Kilnworks prints which strategies will run and an estimated cost, then
-   asks you to confirm:
+4. Compare. Kilnworks prints which strategies will run and an estimated cost (which
+   leaves out judging, see [Cost](#cost)), then asks you to confirm:
 
        uv run kilnworks compare --dataset notes --questions notes-questions.jsonl
 
@@ -62,6 +62,10 @@ This uses a real chat and embedding provider; see
    `compare` command (it switches to the winner) or afterwards by hand:
 
        uv run kilnworks dataset use notes hybrid
+
+   Both build the new index (or, with `--apply`, reuse the one the comparison built),
+   then, before switching, bring it up to date with any documents ingested, re-ingested
+   or deleted while they ran. Ingestion into the dataset waits for that last step.
 
 Pass `--yes` to skip the confirmation prompts. `--strategies vector,hybrid` limits
 which strategies run, `--limit` sets how many passages are retrieved per question
@@ -127,10 +131,11 @@ answers, and when a strategy used a model with no known price.
    the leader is within a 95% paired margin (computed from the questions where exactly
    one of the two was right) is tied with it. If nobody is tied, the leader wins on
    quality.
-3. If there is a tie, `vector` wins when it is among the tied strategies, so a more
-   expensive strategy has to beat the baseline to replace it.
-4. Otherwise the cheapest priced strategy wins. When a tied strategy is unpriced and
-   another is priced, the priced one wins.
+3. If there is a tie, the strategy the dataset currently uses wins when it is among
+   the tied strategies, since keeping it needs no change. Another strategy has to beat
+   it to replace it, and on a tie `--apply` leaves the dataset as it is.
+4. Otherwise the cheapest priced strategy wins, and of two equally cheap ones the
+   faster. When a tied strategy is unpriced and another is priced, the priced one wins.
 5. When costs are equal (or all unpriced), the fastest median time wins.
 
 With few questions almost everything ties. If the verdict says there is no clear
@@ -155,7 +160,9 @@ What is charged to a strategy: the tokens it spends indexing (`index $`) and the
 it spends answering (`$/question`). The judge's calls, and the question generation in
 `evalset generate`, are not charged to any strategy. All of them are recorded in the
 cost ledger, under the `eval` context (the cost of building an index with `dataset use`
-is recorded under `ingest`).
+is recorded under `ingest`). The estimate printed before you confirm is labelled
+`(excluding judging)`: the judge makes two calls per question per strategy, which are not
+in the estimate but are recorded in the cost ledger.
 
 ## The judge
 

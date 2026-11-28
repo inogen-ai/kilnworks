@@ -7,7 +7,6 @@ from collections.abc import Callable, Iterable, Sequence
 
 from pydantic import BaseModel
 
-from kilnworks.core.errors import DatasetNotReady
 from kilnworks.core.ports import CostRecorder, DatasetStore
 from kilnworks.core.strategies import (
     Dataset,
@@ -142,6 +141,7 @@ class Comparator:
         limit: int = 8,
     ) -> Preview:
         ds = self._datasets.get(dataset)
+        self._manager.check_ready(ds)
         runnable, skipped = self._split(ds, strategies)
         items = self._datasets.items(ds.id)
         estimated: float | None = 0.0
@@ -170,11 +170,10 @@ class Comparator:
     ) -> Comparison:
         check_cases(cases)
         ds = self._datasets.get(dataset)
+        self._manager.check_ready(ds)
         runnable, skipped = self._split(ds, strategies)
         if not runnable:
             raise ValueError(no_runnable_message(skipped))
-        if not self._datasets.items(ds.id):
-            raise DatasetNotReady(f"dataset {ds.name!r} has no documents")
         if principals is None:
             tags: set[str] = set()
             for signature in self._datasets.acl_signatures(ds.id):
@@ -199,12 +198,20 @@ class Comparator:
                     for r in results
                 ],
                 max_cost_per_question=max_cost_per_question,
+                baseline=ds.active_strategy,
             )
             warnings = self._warnings(len(cases), results)
             winner = next((r for r in results if r.strategy == decision.winner), None)
             if apply and winner is not None:
                 if winner.deploy_blocker is None:
-                    self._manager.activate(ds, winner.strategy, already_built=True)
+                    try:
+                        # Brings the index up to date with documents ingested meanwhile.
+                        switched = self._manager.activate(ds, winner.strategy, already_built=True)
+                    except StrategyIndexError as exc:
+                        self._record(exc.usage)
+                        raise
+                    if switched is not None:
+                        self._record(switched.usage)
                     applied_winner = winner.strategy
                 else:
                     warnings.append(

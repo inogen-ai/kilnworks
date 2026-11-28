@@ -9,7 +9,10 @@ import pytest
 from typer.testing import CliRunner
 
 from kilnworks.adapters.llm.fake import FakeLLM
+from kilnworks.adapters.strategies.chunked import ChunkStrategy
 from kilnworks.adapters.strategies.contextual import ContextualStrategy
+from kilnworks.adapters.strategies.fake import FakeEchoStrategy
+from kilnworks.adapters.strategies.hybrid import HybridStrategy
 import kilnworks.cli as cli_module
 from kilnworks.cli import app
 from kilnworks.core.strategies import StrategyIndexError, TokenUsage
@@ -722,3 +725,98 @@ def test_evalset_generate_writes_reviewable_file_and_reports_shortfall(
     assert len(out.read_text().splitlines()) == 1
     again = runner.invoke(app, ["evalset", "generate", "-n", "4", "-o", str(out), "--force"])
     assert again.exit_code == 0, again.output
+
+
+def _eval_costs(pg_url):
+    conn = connect(pg_url)
+    try:
+        return conn.execute(
+            "SELECT kind, input_tokens, output_tokens FROM cost_events WHERE context = 'eval'"
+        ).fetchall()
+    finally:
+        conn.close()
+
+
+def _spy_answers(monkeypatch):
+    calls: list[str] = []
+    for cls in (ChunkStrategy, FakeEchoStrategy):
+        original = cls.answer
+
+        def spy(self, *args, _original=original, **kwargs):
+            calls.append(self.name)
+            return _original(self, *args, **kwargs)
+
+        monkeypatch.setattr(cls, "answer", spy)
+    return calls
+
+
+@pytest.mark.parametrize("where", ["", " WHERE title = 'alpha'"])
+def test_compare_refuses_pre_upgrade_documents_before_the_prompt(
+    pg_url, tmp_path, monkeypatch, where
+):
+    questions = _compare_env(monkeypatch, pg_url, tmp_path)
+    conn = connect(pg_url)
+    conn.execute("UPDATE documents SET content = NULL" + where)
+    conn.close()
+    _clear_costs(pg_url)
+    answered = _spy_answers(monkeypatch)
+    result = runner.invoke(
+        app, ["compare", "--questions", str(questions), "--apply"], input="y\n"
+    )
+    assert result.exit_code == 1
+    assert len(result.output.strip().splitlines()) == 1
+    assert "were ingested before datasets existed and have no stored text" in result.output
+    assert "re-ingest them first" in result.output
+    assert "has no documents" not in result.output
+    assert "Proceed?" not in result.output
+    assert answered == []
+    assert _eval_costs(pg_url) == []
+    assert "strategy=vector" in runner.invoke(app, ["dataset", "show", "default"]).output
+
+
+def test_compare_on_empty_dataset_says_it_has_no_documents(pg_url, tmp_path, monkeypatch):
+    _fake_env(monkeypatch, pg_url, tmp_path)
+    questions = tmp_path / "q.jsonl"
+    questions.write_text(
+        json.dumps({"question": "q?", "expected_sources": ["a"], "expected_answer": "x"}) + "\n"
+    )
+    result = runner.invoke(app, ["compare", "--questions", str(questions), "--yes"])
+    assert result.exit_code == 1
+    assert result.output.strip() == "dataset 'default' has no documents"
+
+
+def test_compare_index_failure_after_spending_exits_1_in_one_line(
+    pg_url, tmp_path, monkeypatch
+):
+    questions = _compare_env(monkeypatch, pg_url, tmp_path)
+    _clear_costs(pg_url)
+
+    def failing_index(self, dataset, items):
+        ChunkStrategy.index(self, dataset, items)  # writes chunks, then the provider fails
+        raise StrategyIndexError(
+            "hybrid: rate limited",
+            usage=[TokenUsage(kind="embedding", model="fake", input_tokens=40)],
+        )
+
+    monkeypatch.setattr(HybridStrategy, "index", failing_index)
+    result = runner.invoke(
+        app,
+        ["compare", "--questions", str(questions), "--yes", "--apply",
+         "--strategies", "vector,hybrid", "--report", str(tmp_path / "out")],
+    )
+    assert result.exit_code == 1
+    assert "Traceback" not in result.output
+    assert result.output.strip().splitlines()[-1] == "hybrid: rate limited"
+    assert "hybrid" not in _chunk_strategies(pg_url)
+    assert ("embedding", 40, 0) in _eval_costs(pg_url)
+    assert "strategy=vector" in runner.invoke(app, ["dataset", "show", "default"]).output
+    assert not (tmp_path / "out").exists()
+
+
+def test_compare_estimate_says_it_excludes_judging(pg_url, tmp_path, monkeypatch):
+    questions = _compare_env(monkeypatch, pg_url, tmp_path)
+    result = runner.invoke(
+        app, ["compare", "--questions", str(questions), "--strategies", "vector"], input="n\n"
+    )
+    assert result.exit_code == 0, result.output
+    assert "Estimated cost: $0.00 (excluding judging)" in result.output

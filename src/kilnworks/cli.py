@@ -391,15 +391,13 @@ def compare_command(
         preview = comparator.preview(dataset, names, n_questions=len(cases), limit=limit)
         if not preview.runnable:
             _die(no_runnable_message(preview.skipped))
-        if preview.documents == 0:
-            _die(f"dataset {dataset!r} has no documents")
         typer.echo(f"Will run: {', '.join(preview.runnable)}")
         for skipped in preview.skipped:
             typer.echo(f"Skipping {skipped.strategy}: {skipped.reason}")
         if preview.estimated_cost is None:
             typer.echo("Estimated cost: unknown (unpriced model)")
         else:
-            typer.echo(f"Estimated cost: ${preview.estimated_cost:.2f}")
+            typer.echo(f"Estimated cost: ${preview.estimated_cost:.2f} (excluding judging)")
         typer.echo(f"{len(cases)} questions over {preview.documents} documents")
         if not yes and not typer.confirm("Proceed?"):
             typer.echo("Aborted; nothing changed.")
@@ -417,6 +415,8 @@ def compare_command(
     except UnknownDataset:
         _unknown_dataset(dataset)
     except (ValueError, UnknownStrategy, DatasetNotReady, ProviderError) as exc:
+        _die(str(exc))
+    except StrategyIndexError as exc:  # its usage was already recorded by the comparator
         _die(str(exc))
     typer.echo(render_table(comparison))
     json_path, md_path = write_report(comparison, report)

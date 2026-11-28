@@ -22,6 +22,7 @@ from kilnworks.costmeter.prices import PriceTable
 from kilnworks.evals.compare import Comparator, Skipped
 from kilnworks.evals.dataset import EvalCase
 from kilnworks.evals.judge import SubstringJudge, Verdict
+from kilnworks.evals.report import render_table
 from tests.support import InMemoryDatasets
 
 TEXTS = {
@@ -71,6 +72,7 @@ class ScriptedStrategy:
         self._index_error = index_error
         self.index_calls = 0
         self.drop_calls = 0
+        self.added: list[list[str]] = []
         self.principals: list[list[str]] = []
 
     def availability(self) -> Availability:
@@ -86,7 +88,8 @@ class ScriptedStrategy:
         return IndexReport(documents=len(items), chunks=len(items), usage=self._index_usage)
 
     def add(self, dataset, items) -> IndexReport:
-        return IndexReport()
+        self.added.append([item.title for item in items])
+        return IndexReport(documents=len(items), usage=self._index_usage)
 
     def remove(self, dataset, document_ids) -> None:
         return None
@@ -481,3 +484,96 @@ def test_apply_that_fails_dropping_the_old_index_keeps_the_new_one():
         _comparator(datasets, [vector, b]).run("default", _cases(), apply=True)
     assert datasets.get("default").active_strategy == "b"
     assert b.drop_calls == 0
+
+
+def _late_item() -> SourceItem:
+    return SourceItem(
+        document_id=uuid4(), source_uri="file://late", title="late",
+        text="late arrival", acl_tags=["staff"],
+    )
+
+
+def test_apply_adds_documents_ingested_during_the_run_and_records_the_spend():
+    class IngestDuringRun(ScriptedStrategy):
+        def answer(self, dataset, question, principals, limit=8, source_ids=None):
+            if not self.principals:
+                datasets.add_item("default", _late_item())
+            return super().answer(dataset, question, principals, limit, source_ids)
+
+    datasets = _datasets()
+    cost = RecordingCost()
+    usage = [TokenUsage(kind="embedding", model="e", input_tokens=7)]
+    vector = ScriptedStrategy("vector", {})
+    b = IngestDuringRun("b", _right(), index_usage=usage)
+    comparison = _comparator(datasets, [vector, b], cost=cost).run(
+        "default", _cases(), apply=True
+    )
+    assert comparison.applied is True
+    assert b.added == [["late"]]
+    assert cost.events.count(("embedding", "e", 7, 0, "eval", None)) == 2  # build + reconcile
+    assert datasets.get("default").active_strategy == "b"
+
+
+def test_reconcile_index_error_usage_is_recorded_and_nothing_is_switched():
+    class FailingAdd(ScriptedStrategy):
+        def answer(self, dataset, question, principals, limit=8, source_ids=None):
+            if not self.principals:
+                datasets.add_item("default", _late_item())
+            return super().answer(dataset, question, principals, limit, source_ids)
+
+        def add(self, dataset, items):
+            spent = [TokenUsage(kind="embedding", model="e", input_tokens=3)]
+            raise StrategyIndexError("provider went away", spent)
+
+    datasets = _datasets()
+    cost = RecordingCost()
+    vector = ScriptedStrategy("vector", {})
+    b = FailingAdd("b", _right())
+    with pytest.raises(StrategyIndexError):
+        _comparator(datasets, [vector, b], cost=cost).run("default", _cases(), apply=True)
+    assert ("embedding", "e", 3, 0, "eval", None) in cost.events
+    assert datasets.get("default").active_strategy == "vector"
+    assert b.drop_calls == 1 and vector.drop_calls == 0
+
+
+def _on_hybrid(datasets: InMemoryDatasets) -> None:
+    datasets.set_strategies(datasets.get("default").id, "hybrid", ["hybrid"])
+
+
+def test_a_tie_goes_to_the_active_strategy_and_apply_changes_nothing():
+    datasets = _datasets()
+    _on_hybrid(datasets)
+    vector, hybrid = ScriptedStrategy("vector", _right()), ScriptedStrategy("hybrid", _right())
+    comparison = _comparator(datasets, [vector, hybrid]).run("default", _cases(), apply=True)
+    assert (comparison.decision.winner, comparison.decision.reason) == ("hybrid", "baseline")
+    assert comparison.applied is True
+    assert (hybrid.index_calls, hybrid.drop_calls, hybrid.added) == (0, 0, [])
+    assert (vector.index_calls, vector.drop_calls) == (1, 1)
+    dataset = datasets.get("default")
+    assert (dataset.active_strategy, dataset.maintained_strategies) == ("hybrid", ["hybrid"])
+    assert "picked hybrid: no change needed" in render_table(comparison)
+
+
+def _pre_upgrade(datasets: InMemoryDatasets, missing: int) -> None:
+    datasets.missing[datasets.get("default").id] = missing
+
+
+@pytest.mark.parametrize("with_text", [False, True])
+def test_pre_upgrade_documents_are_refused_before_any_strategy_runs(with_text):
+    datasets = _datasets(items=with_text)
+    _pre_upgrade(datasets, 3)
+    vector, b = ScriptedStrategy("vector", _right()), ScriptedStrategy("b", _right())
+    comparator = _comparator(datasets, [vector, b])
+    message = r"^3 document\(s\) in dataset 'default' were ingested before datasets existed"
+    with pytest.raises(DatasetNotReady, match=message):
+        comparator.preview("default", n_questions=4)
+    with pytest.raises(DatasetNotReady, match=message):
+        comparator.run("default", _cases())
+    assert vector.principals == [] and b.principals == []
+    assert b.index_calls == 0
+
+
+def test_preview_refuses_an_empty_dataset():
+    datasets = _datasets(items=False)
+    with pytest.raises(DatasetNotReady, match="^dataset 'default' has no documents$"):
+        _comparator(datasets, [ScriptedStrategy("vector", {})]).preview("default")
