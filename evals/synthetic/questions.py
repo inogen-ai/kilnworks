@@ -591,7 +591,8 @@ def _mixed(world: World) -> list[dict]:
            _count(Counter(m.tier for m in world.members)[TIERS[2]], "member"), guide, "aggregate")
     )
 
-    qs += _chart_questions(world, (1, 6, 8, 11), report)[:5]
+    # The monthly revenue the chart shows can also be summed from orders.csv here.
+    qs += _chart_questions(world, (1, 6, 8, 11), [*report, *orders])[:5]
 
     qs.append(
         _q("What are the recorded causes of failed firings?", _names(CAUSES), report, "summary")

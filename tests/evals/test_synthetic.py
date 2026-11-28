@@ -257,7 +257,17 @@ def test_visual_questions_name_the_chart_source(tmp_path):
         visual = [
             c for c in load_cases(out[name] / "questions.jsonl") if c.question_type == "visual"
         ]
-        assert visual and all(c.expected_sources == ["annual-report"] for c in visual)
+        # In `mixed` the monthly revenue is also derivable from orders.csv.
+        expected = ["annual-report", "orders"] if name == "mixed" else ["annual-report"]
+        assert visual and all(c.expected_sources == expected for c in visual)
+
+
+def test_kiln_pages_use_the_right_article(tmp_path):
+    root = generate(tmp_path, 7, ["pdf"])["pdf"] / "corpus"
+    text = " ".join(parse_file(pdf).text for pdf in sorted(root.glob("*.pdf")))
+    assert "is an electric kiln" in text
+    assert "is a gas kiln" in text
+    assert " a electric" not in text
 
 
 def test_mixed_corpus_files(tmp_path):

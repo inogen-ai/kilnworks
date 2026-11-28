@@ -191,6 +191,10 @@ def _plural(n: int, noun: str) -> str:
     return f"{n} {noun}" if n == 1 else f"{n} {noun}s"
 
 
+def _article(word: str) -> str:
+    return "an" if word[:1].lower() in "aeiou" else "a"
+
+
 def featured_glazes(world: World) -> dict[str, str]:
     """The three glazes the annual report names, keyed by the title the report gives them."""
     return {
@@ -261,7 +265,8 @@ def _report_story(world: World) -> list:
         section(
             _page(
                 f"The {kiln.name} kiln",
-                f"The {kiln.name} kiln is a {kiln.kind} kiln in the {kiln.room} room. It "
+                f"The {kiln.name} kiln is {_article(kiln.kind)} {kiln.kind} kiln in the "
+                f"{kiln.room} room. It "
                 f"holds {kiln.capacity_litres} litres and reaches cone {kiln.max_cone}.",
                 f"The {kiln.name} kiln ran {_plural(len(runs), 'firing')} in 2025, and "
                 f"{len(lost)} of them failed.",
