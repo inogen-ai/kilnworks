@@ -31,7 +31,7 @@ def _write(path: Path, text: str) -> None:
     path.write_bytes(text.encode("utf-8"))
 
 
-def write_markdown(world: World, out: Path) -> None:
+def write_glaze_handbook(world: World, out: Path) -> None:
     glaze_lines = ["# Glaze Handbook", ""]
     for glaze in world.glazes:
         recipe = ", ".join(f"{percent}% {name}" for name, percent in glaze.ingredients)
@@ -45,6 +45,8 @@ def write_markdown(world: World, out: Path) -> None:
         ]
     _write(out / "glaze-handbook.md", "\n".join(glaze_lines))
 
+
+def write_kiln_manual(world: World, out: Path) -> None:
     kiln_lines = ["# Kiln Manual", ""]
     for kiln in world.kilns:
         kiln_lines += [
@@ -59,6 +61,8 @@ def write_markdown(world: World, out: Path) -> None:
         ]
     _write(out / "kiln-manual.md", "\n".join(kiln_lines))
 
+
+def write_membership_guide(world: World, out: Path) -> None:
     member_lines = ["# Membership Guide", "", "## Tiers", ""]
     for tier in TIERS:
         member_lines += [
@@ -76,13 +80,22 @@ def write_markdown(world: World, out: Path) -> None:
     member_lines.append("")
     _write(out / "membership-guide.md", "\n".join(member_lines))
 
+
+def write_safety_policy(world: World, out: Path) -> None:
     safety = ["# Safety Policy", "", "Failed firings have five recorded causes.", ""]
     for cause in CAUSES:
         safety += [f"## {cause.capitalize()}", "", f"Prevention rule: {CAUSE_RULES[cause]}", ""]
     _write(out / "safety-policy.md", "\n".join(safety))
 
 
-def write_text(world: World, out: Path) -> None:
+def write_markdown(world: World, out: Path) -> None:
+    write_glaze_handbook(world, out)
+    write_kiln_manual(world, out)
+    write_membership_guide(world, out)
+    write_safety_policy(world, out)
+
+
+def write_firing_log(world: World, out: Path) -> None:
     log = []
     for f in world.firings:
         log.append(
@@ -92,6 +105,8 @@ def write_text(world: World, out: Path) -> None:
         )
     _write(out / "firing-log-2025.txt", "\n\n".join(log) + "\n")
 
+
+def write_studio_notes(world: World, out: Path) -> None:
     notes = []
     for m in world.members:
         mentoring = (
@@ -103,6 +118,8 @@ def write_text(world: World, out: Path) -> None:
         )
     _write(out / "studio-notes.txt", "\n\n".join(notes) + "\n")
 
+
+def write_incident_reports(world: World, out: Path) -> None:
     reports = []
     for f in world.firings:
         if f.failure_cause:
@@ -113,6 +130,12 @@ def write_text(world: World, out: Path) -> None:
     _write(out / "incident-reports.txt", "\n\n".join(reports) + "\n")
 
 
+def write_text(world: World, out: Path) -> None:
+    write_firing_log(world, out)
+    write_studio_notes(world, out)
+    write_incident_reports(world, out)
+
+
 def _write_delimited(path: Path, header: list[str], rows: list[list], delimiter: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("w", encoding="utf-8", newline="") as handle:
@@ -121,7 +144,7 @@ def _write_delimited(path: Path, header: list[str], rows: list[list], delimiter:
         writer.writerows(rows)
 
 
-def write_tables(world: World, out: Path) -> None:
+def write_orders_csv(world: World, out: Path) -> None:
     _write_delimited(
         out / "orders.csv",
         ["id", "date", "member", "item", "quantity", "unit_price"],
@@ -131,6 +154,9 @@ def write_tables(world: World, out: Path) -> None:
         ],
         ",",
     )
+
+
+def write_inventory_tsv(world: World, out: Path) -> None:
     _write_delimited(
         out / "inventory.tsv",
         ["ingredient", "glazes_using", "stock_kg"],
@@ -138,6 +164,8 @@ def write_tables(world: World, out: Path) -> None:
         "\t",
     )
 
+
+def write_studio_records(world: World, out: Path) -> None:
     workbook = Workbook()
     fixed = datetime(2025, 1, 1)
     workbook.properties.created = fixed
@@ -159,3 +187,9 @@ def write_tables(world: World, out: Path) -> None:
         members.append([m.name, m.joined.isoformat(), m.tier, m.mentor])
     out.mkdir(parents=True, exist_ok=True)
     workbook.save(out / "studio-records.xlsx")
+
+
+def write_tables(world: World, out: Path) -> None:
+    write_orders_csv(world, out)
+    write_inventory_tsv(world, out)
+    write_studio_records(world, out)

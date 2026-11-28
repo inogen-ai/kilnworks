@@ -8,18 +8,23 @@ from pathlib import Path
 from evals.synthetic.questions import questions_for
 from evals.synthetic.world import build_world
 from evals.synthetic.writers import write_markdown, write_tables, write_text
+from evals.synthetic.writers_visual import write_images, write_mixed, write_pdf
 
 DATASETS = ("markdown", "text", "tables", "pdf", "images", "mixed")
-_WRITERS = {"markdown": write_markdown, "text": write_text, "tables": write_tables}
+_WRITERS = {
+    "markdown": write_markdown,
+    "text": write_text,
+    "tables": write_tables,
+    "pdf": write_pdf,
+    "images": write_images,
+    "mixed": write_mixed,
+}
 
 
 def generate(out: Path, seed: int = 7, datasets: Sequence[str] = DATASETS) -> dict[str, Path]:
     unknown = [name for name in datasets if name not in DATASETS]
     if unknown:
         raise ValueError(f"unknown dataset(s): {', '.join(unknown)}")
-    missing = [name for name in datasets if name not in _WRITERS]
-    if missing:
-        raise NotImplementedError(f"dataset(s) not implemented yet: {', '.join(missing)}")
     world = build_world(seed)
     paths: dict[str, Path] = {}
     for name in datasets:
